@@ -313,6 +313,7 @@
             <li><a href="#" onclick="loadSubModuleContent('Settings-3', 'HR-branch management')">HR-branch management</a></li>
             <li><a href="#" onclick="loadSubModuleContent('Settings-4', 'HR-total balance')">HR-total balance</a></li>
             <li><a href="#" onclick="loadSubModuleContent('Settings-5', 'HR-working report')">HR-working report</a></li>
+            <li><a href="#" onclick="loadSubModuleContent('Settings-6', 'ক্যারিয়ার')">ক্যারিয়ার</a></li>
         </ul>
     </div>
 
@@ -586,6 +587,8 @@
                 renderHRPermissionUI(formArea);
             } else if (moduleKey === 'Settings-3') {
                 renderBranchManagementUI(formArea);
+            } else if (moduleKey === 'Settings-6') {
+                renderHRCareerUI(formArea);
             } else {
                 renderGenericModuleUI(formArea, moduleKey, moduleTitle);
             }
@@ -793,6 +796,360 @@
                 document.getElementById('careerName').value = '';
                 document.getElementById('careerMobile').value = '';
             } catch(e) { console.error(e); alert('ত্রুটি ঘটেছে!'); }
+        }
+        let hrCareerApplicationsList = [];
+        let currentHrCareerPdfItem = null;
+
+        function buildHrCareerPdfHtml(app) {
+            const photoTag = app.photoBase64
+                ? `<img src="${app.photoBase64}" alt="Applicant Photo" style="width: 115px; height: 130px; object-fit: cover; border-radius: 8px; border: 2px solid #1e3c72;">`
+                : `<div style="width: 115px; height: 130px; border: 1px dashed #94a3b8; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: #64748b; font-size: 13px;">ছবি নেই</div>`;
+
+            return `
+                <div style="font-family: 'SolaimanLipi', Arial, sans-serif; color: #1e293b; line-height: 1.6;">
+                    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; border-bottom: 3px solid #1e3c72; padding-bottom: 16px; margin-bottom: 20px;">
+                        <div>
+                            <h2 style="margin: 0 0 6px; color: #1e3c72; font-size: 24px;">${app.name || '-'}</h2>
+                            <p style="margin: 0 0 4px; font-weight: bold; color: #334155;">আবেদনকৃত পদ: ${app.position || '-'}</p>
+                            <p style="margin: 0 0 4px; font-size: 14px;">আবেদন আইডি: <b>${app.applicationId || '-'}</b></p>
+                            <p style="margin: 0; font-size: 14px;">মোবাইল: ${app.mobile || '-'} | ইমেইল: ${app.email || '-'}</p>
+                        </div>
+                        <div>${photoTag}</div>
+                    </div>
+
+                    <h4 style="background: #e3f2fd; color: #1e3c72; padding: 7px 12px; border-radius: 6px; margin: 16px 0 10px;">ব্যক্তিগত তথ্য</h4>
+                    <table style="width: 100%; border-collapse: collapse; margin-bottom: 14px; font-size: 14px;">
+                        <tr>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; width: 25%; font-weight: bold;">বাবার নাম</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; width: 25%;">${app.fatherName || '-'}</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; width: 25%; font-weight: bold;">মায়ের নাম</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; width: 25%;">${app.motherName || '-'}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; font-weight: bold;">জন্ম তারিখ</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1;">${app.dob || '-'}</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; font-weight: bold;">বৈবাহিক অবস্থা</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1;">${app.maritalStatus || '-'}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; font-weight: bold;">ধর্ম</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1;">${app.religion || '-'}</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; font-weight: bold;">জাতীয়তা</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1;">${app.nationality || '-'}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; font-weight: bold;">রক্তের গ্রুপ</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1;">${app.bloodGroup || '-'}</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1; font-weight: bold;">NID নম্বর</td>
+                            <td style="padding: 7px 10px; border: 1px solid #cbd5e1;">${app.nid || '-'}</td>
+                        </tr>
+                    </table>
+
+                    <h4 style="background: #e3f2fd; color: #1e3c72; padding: 7px 12px; border-radius: 6px; margin: 16px 0 10px;">ঠিকানা</h4>
+                    <p style="margin: 4px 0; font-size: 14px;"><b>বর্তমান ঠিকানা:</b> ${app.presentAddress || '-'}</p>
+                    <p style="margin: 4px 0; font-size: 14px;"><b>স্থায়ী ঠিকানা:</b> ${app.permanentAddress || '-'}</p>
+
+                    <h4 style="background: #e3f2fd; color: #1e3c72; padding: 7px 12px; border-radius: 6px; margin: 16px 0 10px;">শিক্ষাগত যোগ্যতা ও দক্ষতা</h4>
+                    <p style="margin: 4px 0; font-size: 14px; white-space: pre-line;"><b>শিক্ষাগত যোগ্যতা:</b>\n${app.education || '-'}</p>
+                    <p style="margin: 6px 0; font-size: 14px;"><b>ভাষা:</b> ${app.languages || '-'} | <b>কম্পিউটার দক্ষতা:</b> ${app.computerSkills || '-'}</p>
+                    <p style="margin: 4px 0; font-size: 14px;"><b>শখ:</b> ${app.hobbies || '-'}</p>
+
+                    <h4 style="background: #e3f2fd; color: #1e3c72; padding: 7px 12px; border-radius: 6px; margin: 16px 0 10px;">কর্ম অভিজ্ঞতা ও রেফারেন্স</h4>
+                    <p style="margin: 4px 0; font-size: 14px; white-space: pre-line;"><b>কর্ম অভিজ্ঞতা:</b>\n${app.experience || '-'}</p>
+                    <p style="margin: 6px 0; font-size: 14px;"><b>রেফারেন্স ১:</b> ${app.reference1 || '-'}</p>
+                    <p style="margin: 4px 0; font-size: 14px;"><b>রেফারেন্স ২:</b> ${app.reference2 || '-'}</p>
+                    <p style="margin: 6px 0; font-size: 14px;"><b>ট্রানজেকশন নম্বর:</b> ${app.transactionId || '-'}</p>
+                </div>
+            `;
+        }
+
+        async function renderHRCareerUI(container) {
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 20px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 25px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px;">
+                        <h3 style="margin: 0; color: #1e3c72;">ক্যারিয়ার আবেদন তালিকা ও আবেদন আইডি সার্চ</h3>
+                        <button type="button" onclick="printAllCareerApplicationsList()" style="padding: 10px 20px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            সম্পূর্ণ লিস্ট প্রিন্ট করুন
+                        </button>
+                    </div>
+
+                    <div style="background: #eef4ff; padding: 15px; border-radius: 10px; border: 1px solid #90caf9; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="hrSearchAppIdInput" style="font-weight: bold; color: #1e3c72;">আবেদন আইডি দিয়ে সার্চ (PDF ভিউ):</label>
+                        <input type="text" id="hrSearchAppIdInput" placeholder="যেমন: APP-2026-12345" style="padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 8px; width: 240px; background: white;">
+                        <button type="button" onclick="searchAndShowCareerPdfById()" style="padding: 10px 18px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            সার্চ ও PDF দেখুন
+                        </button>
+                        <button type="button" onclick="resetHrCareerSearch()" style="padding: 10px 14px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            রিসেট
+                        </button>
+                    </div>
+
+                    <div id="hrSingleAppPdfBox" style="display: none; background: #ffffff; border: 2px solid #1e3c72; border-radius: 12px; padding: 22px; margin-bottom: 25px; box-shadow: 0 6px 18px rgba(0,0,0,0.08);">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; border-bottom: 2px solid #e3f2fd; padding-bottom: 12px; margin-bottom: 18px;">
+                            <h4 style="margin: 0; color: #1e3c72;">আবেদনের PDF প্রিভিউ</h4>
+                            <div style="display: flex; gap: 10px;">
+                                <button type="button" onclick="downloadSearchedCareerPdf()" style="padding: 9px 18px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                                    PDF ডাউনলোড করুন
+                                </button>
+                                <button type="button" onclick="closeHrSingleAppPdfBox()" style="padding: 9px 14px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                                    বন্ধ করুন
+                                </button>
+                            </div>
+                        </div>
+                        <div id="hrSingleAppPdfContent"></div>
+                    </div>
+
+                    <div class="table-container" id="printableAllCareersContainer" style="margin-bottom: 0;">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>আবেদন আইডি</th>
+                                    <th>পদ</th>
+                                    <th>নাম</th>
+                                    <th>বাবার নাম</th>
+                                    <th>মায়ের নাম</th>
+                                    <th>ধর্ম</th>
+                                    <th>জাতীয়তা</th>
+                                    <th>জন্ম তারিখ</th>
+                                    <th>বৈবাহিক অবস্থা</th>
+                                    <th>রক্তের গ্রুপ</th>
+                                    <th>NID</th>
+                                    <th>মোবাইল</th>
+                                    <th>ইমেইল</th>
+                                    <th>বর্তমান ঠিকানা</th>
+                                    <th>স্থায়ী ঠিকানা</th>
+                                    <th>শিক্ষাগত যোগ্যতা</th>
+                                    <th>ভাষা</th>
+                                    <th>কম্পিউটার দক্ষতা</th>
+                                    <th>কর্ম অভিজ্ঞতা</th>
+                                    <th>শখ</th>
+                                    <th>রেফারেন্স ১</th>
+                                    <th>রেফারেন্স ২</th>
+                                    <th>ট্রানজেকশন নম্বর</th>
+                                    <th>ছবি</th>
+                                    <th>ডিলিট</th>
+                                </tr>
+                            </thead>
+                            <tbody id="hrCareerTableBody">
+                                <tr><td colspan="25" style="padding: 15px; text-align: center;">লোড হচ্ছে...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+            await fetchHrCareerApplications();
+        }
+
+        async function fetchHrCareerApplications() {
+            try {
+                const snapshot = await window.getDocs(window.collection(window.db, "careers"));
+                hrCareerApplicationsList = [];
+                snapshot.forEach(docSnap => {
+                    hrCareerApplicationsList.push({ docId: docSnap.id, ...docSnap.data() });
+                });
+                populateHrCareerTable(hrCareerApplicationsList);
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        function populateHrCareerTable(list) {
+            const tbody = document.getElementById('hrCareerTableBody');
+            if (!tbody) return;
+            tbody.innerHTML = '';
+
+            if (!list || list.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="25" style="padding: 15px; text-align: center; color: #777;">কোনো আবেদন পাওয়া যায়নি</td></tr>`;
+                return;
+            }
+
+            list.forEach(item => {
+                const photoCell = item.photoBase64
+                    ? `<img src="${item.photoBase64}" alt="Photo" style="width: 45px; height: 45px; object-fit: cover; border-radius: 50%;">`
+                    : `-`;
+
+                tbody.innerHTML += `
+                    <tr>
+                        <td style="font-weight: bold;">${item.applicationId || '-'}</td>
+                        <td>${item.position || '-'}</td>
+                        <td style="font-weight: bold;">${item.name || '-'}</td>
+                        <td>${item.fatherName || '-'}</td>
+                        <td>${item.motherName || '-'}</td>
+                        <td>${item.religion || '-'}</td>
+                        <td>${item.nationality || '-'}</td>
+                        <td>${item.dob || '-'}</td>
+                        <td>${item.maritalStatus || '-'}</td>
+                        <td>${item.bloodGroup || '-'}</td>
+                        <td>${item.nid || '-'}</td>
+                        <td>${item.mobile || '-'}</td>
+                        <td>${item.email || '-'}</td>
+                        <td>${item.presentAddress || '-'}</td>
+                        <td>${item.permanentAddress || '-'}</td>
+                        <td style="white-space: pre-line;">${item.education || '-'}</td>
+                        <td>${item.languages || '-'}</td>
+                        <td>${item.computerSkills || '-'}</td>
+                        <td style="white-space: pre-line;">${item.experience || '-'}</td>
+                        <td>${item.hobbies || '-'}</td>
+                        <td>${item.reference1 || '-'}</td>
+                        <td>${item.reference2 || '-'}</td>
+                        <td>${item.transactionId || '-'}</td>
+                        <td>${photoCell}</td>
+                        <td>
+                            <button type="button" onclick="deleteHrCareerApplication('${item.docId}')" style="padding: 6px 12px; background: #ff5252; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold;">
+                                ডিলিট
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            });
+        }
+
+        function printAllCareerApplicationsList() {
+            const tableEl = document.getElementById('printableAllCareersContainer');
+            if (!tableEl) return;
+
+            const printWin = window.open('', '_blank', 'width=1100,height=800');
+            printWin.document.write(`
+                <!DOCTYPE html>
+                <html lang="bn">
+                <head>
+                    <meta charset="UTF-8">
+                    <title>সকল ক্যারিয়ার আবেদন তালিকা</title>
+                    <style>
+                        body {
+                            font-family: 'SolaimanLipi', Arial, sans-serif;
+                            padding: 15px;
+                            color: #1e293b;
+                        }
+                        h2 {
+                            text-align: center;
+                            color: #1e3c72;
+                            margin-bottom: 15px;
+                        }
+                        table {
+                            width: 100%;
+                            border-collapse: collapse;
+                            font-size: 11px;
+                        }
+                        th, td {
+                            border: 1px solid #cbd5e1;
+                            padding: 6px;
+                            text-align: left;
+                            word-break: break-word;
+                        }
+                        th {
+                            background: #e3f2fd;
+                            color: #1e3c72;
+                        }
+                        th:last-child, td:last-child {
+                            display: none;
+                        }
+                    </style>
+                </head>
+                <body>
+                    <h2>সকল ক্যারিয়ার আবেদন তালিকা</h2>
+                    ${tableEl.innerHTML}
+                    <script>
+                        window.onload = function() {
+                            window.print();
+                        };
+                    <\/script>
+                </body>
+                </html>
+            `);
+            printWin.document.close();
+        }
+
+        async function searchAndShowCareerPdfById() {
+            const appIdInput = (document.getElementById('hrSearchAppIdInput').value || '').trim();
+            if (!appIdInput) {
+                alert('অনুগ্রহ করে আবেদন আইডি লিখুন!');
+                return;
+            }
+
+            if (!hrCareerApplicationsList || hrCareerApplicationsList.length === 0) {
+                await fetchHrCareerApplications();
+            }
+
+            const matched = hrCareerApplicationsList.find(
+                app => (app.applicationId || '').trim().toLowerCase() === appIdInput.toLowerCase()
+            );
+
+            if (!matched) {
+                alert('এই আবেদন আইডিতে কোনো আবেদন পাওয়া যায়নি!');
+                return;
+            }
+
+            currentHrCareerPdfItem = matched;
+            document.getElementById('hrSingleAppPdfContent').innerHTML = buildHrCareerPdfHtml(matched);
+            document.getElementById('hrSingleAppPdfBox').style.display = 'block';
+            document.getElementById('hrSingleAppPdfBox').scrollIntoView({ behavior: 'smooth' });
+        }
+
+        function resetHrCareerSearch() {
+            document.getElementById('hrSearchAppIdInput').value = '';
+            closeHrSingleAppPdfBox();
+        }
+
+        function closeHrSingleAppPdfBox() {
+            const box = document.getElementById('hrSingleAppPdfBox');
+            if (box) box.style.display = 'none';
+            currentHrCareerPdfItem = null;
+        }
+
+        function downloadSearchedCareerPdf() {
+            const pdfHtml = document.getElementById('hrSingleAppPdfContent').innerHTML;
+            if (!pdfHtml) {
+                alert('ডাউনলোড করার মতো কোনো আবেদন নেই!');
+                return;
+            }
+
+            const fileTitle = currentHrCareerPdfItem && currentHrCareerPdfItem.applicationId
+                ? `Application - ${currentHrCareerPdfItem.applicationId}`
+                : 'Application PDF';
+
+            const printWin = window.open('', '_blank', 'width=850,height=950');
+            printWin.document.write(`
+                <!DOCTYPE html>
+                <html lang="bn">
+                <head>
+                    <meta charset="UTF-8">
+                    <title>${fileTitle}</title>
+                    <style>
+                        body {
+                            font-family: 'SolaimanLipi', Arial, sans-serif;
+                            padding: 25px;
+                            margin: 0;
+                            color: #1e293b;
+                        }
+                        @media print {
+                            body { padding: 10px; }
+                        }
+                    </style>
+                </head>
+                <body>
+                    ${pdfHtml}
+                    <script>
+                        window.onload = function() {
+                            window.print();
+                        };
+                    <\/script>
+                </body>
+                </html>
+            `);
+            printWin.document.close();
+        }
+
+        async function deleteHrCareerApplication(docId) {
+            if (!confirm('আপনি কি নিশ্চিতভাবে এই আবেদনটি ডিলিট করতে চান?')) return;
+            try {
+                await window.deleteDoc(window.doc(window.db, "careers", docId));
+                alert('আবেদন সফলভাবে ডিলিট করা হয়েছে!');
+                await fetchHrCareerApplications();
+            } catch (e) {
+                console.error(e);
+                alert('ডিলিট করতে সমস্যা হয়েছে!');
+            }
         }
           function readCareerPhotoBase64(file) {
             return new Promise((resolve, reject) => {
@@ -1368,6 +1725,7 @@
                             <label><input type="checkbox" class="sub-perm-box" value="Settings-3"> HR ৩: HR-branch management</label>
                             <label><input type="checkbox" class="sub-perm-box" value="Settings-4"> HR ৪: HR-total balance</label>
                             <label><input type="checkbox" class="sub-perm-box" value="Settings-5"> HR ৫: HR-working report</label>
+                            <label><input type="checkbox" class="sub-perm-box" value="Settings-6"> HR ৬: ক্যারিয়ার</label>
                         </div>
                         <button onclick="saveUserSubPermissions()" style="padding: 12px 30px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 16px;">পারমিশন সেভ বা আপডেট করুন</button>
                     </div>
