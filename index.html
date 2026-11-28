@@ -899,10 +899,11 @@
                         <div id="hrSingleAppPdfContent"></div>
                     </div>
 
-                    <div class="table-container" id="printableAllCareersContainer" style="margin-bottom: 0;">
-                        <table>
+               <div class="table-container" id="printableAllCareersContainer" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                        <table style="min-width: 2200px; border-collapse: collapse;">
                             <thead>
                                 <tr>
+                                    <th>ডিলিট</th>
                                     <th>আবেদন আইডি</th>
                                     <th>পদ</th>
                                     <th>নাম</th>
@@ -927,7 +928,6 @@
                                     <th>রেফারেন্স ২</th>
                                     <th>ট্রানজেকশন নম্বর</th>
                                     <th>ছবি</th>
-                                    <th>ডিলিট</th>
                                 </tr>
                             </thead>
                             <tbody id="hrCareerTableBody">
@@ -968,8 +968,13 @@
                     ? `<img src="${item.photoBase64}" alt="Photo" style="width: 45px; height: 45px; object-fit: cover; border-radius: 50%;">`
                     : `-`;
 
-                tbody.innerHTML += `
+               tbody.innerHTML += `
                     <tr>
+                        <td>
+                            <button type="button" onclick="deleteHrCareerApplication('${item.docId}')" style="padding: 6px 12px; background: #ff5252; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold;">
+                                ডিলিট
+                            </button>
+                        </td>
                         <td style="font-weight: bold;">${item.applicationId || '-'}</td>
                         <td>${item.position || '-'}</td>
                         <td style="font-weight: bold;">${item.name || '-'}</td>
@@ -994,11 +999,6 @@
                         <td>${item.reference2 || '-'}</td>
                         <td>${item.transactionId || '-'}</td>
                         <td>${photoCell}</td>
-                        <td>
-                            <button type="button" onclick="deleteHrCareerApplication('${item.docId}')" style="padding: 6px 12px; background: #ff5252; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold;">
-                                ডিলিট
-                            </button>
-                        </td>
                     </tr>
                 `;
             });
@@ -1041,7 +1041,7 @@
                             background: #e3f2fd;
                             color: #1e3c72;
                         }
-                        th:last-child, td:last-child {
+                      th:first-child, td:first-child {
                             display: none;
                         }
                     </style>
