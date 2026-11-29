@@ -491,6 +491,7 @@
                         localStorage.setItem('loggedUserId', data.code || id);
                         localStorage.setItem('loggedUserName', data.name || id);
                         localStorage.setItem('loggedUserRole', data.role || 'User');
+                        localStorage.setItem('loggedUserBranch', data.branch || '');
                         closeLoginModal();
                         checkPersistentLogin();
                         alert(`স্বাগতম, ${data.name}! সফলভাবে লগইন করা হয়েছে।`);
@@ -587,6 +588,8 @@
                 renderHRPermissionUI(formArea);
             } else if (moduleKey === 'Settings-3') {
                 renderBranchManagementUI(formArea);
+           } else if (moduleKey === 'Member-1') {
+                await renderMemberRegistrationUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -1719,6 +1722,380 @@
             document.getElementById('setupUserPassword').value = '';
             document.getElementById('setupUserRole').value = '';
             document.getElementById('setupUserStatus').selectedIndex = 0;
+        }
+        // =========================================================================
+        // সদস্য ব্যবস্থাপনা: নতুন রেজিস্ট্রেশন (Member-1)
+        // =========================================================================
+        let isSavingMemberRegistration = false;
+        let somitiMembersCache = [];
+
+        function getActiveSomitiUserInfo() {
+            const userId = localStorage.getItem('loggedUserId') || '';
+            const userName = localStorage.getItem('loggedUserName') || '';
+            const branch = localStorage.getItem('loggedUserBranch') || (userId === 'admin' ? 'Head Office' : '');
+            return { userId, userName, branch };
+        }
+
+        function readAdmissionPhotoAsBase64(file) {
+            return new Promise((resolve, reject) => {
+                if (!file) return resolve('');
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = reject;
+                reader.readAsDataURL(file);
+            });
+        }
+
+        async function generateNextNumericMemberAccNo() {
+            let maxAcc = 100000;
+            try {
+                const snap = await window.getDocs(window.collection(window.db, "members"));
+                snap.forEach(docSnap => {
+                    const data = docSnap.data() || {};
+                    const digitsOnly = String(data.accNumber || docSnap.id || '').replace(/\D/g, '');
+                    if (digitsOnly) {
+                        const num = parseInt(digitsOnly, 10);
+                        if (!Number.isNaN(num) && num > maxAcc) {
+                            maxAcc = num;
+                        }
+                    }
+                });
+            } catch (e) {
+                console.error(e);
+            }
+            return String(maxAcc + 1);
+        }
+
+        async function populateMemberAutoFields() {
+            const userInfo = getActiveSomitiUserInfo();
+            const todayStr = new Date().toISOString().split('T')[0];
+            const nextAcc = await generateNextNumericMemberAccNo();
+
+            const elUserId = document.getElementById('admUserId');
+            const elDate = document.getElementById('admDate');
+            const elUserName = document.getElementById('admUserName');
+            const elAccNo = document.getElementById('admAccNumber');
+            const elBranch = document.getElementById('admBranch');
+
+            if (elUserId) elUserId.value = userInfo.userId;
+            if (elDate) elDate.value = todayStr;
+            if (elUserName) elUserName.value = userInfo.userName;
+            if (elAccNo) elAccNo.value = nextAcc;
+            if (elBranch) elBranch.value = userInfo.branch;
+        }
+
+        async function renderMemberRegistrationUI(container) {
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 12px; border: 1px solid #cbd5e1;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <h3 style="margin: 0; color: #1e3c72;">CLIENT ADMISION</h3>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">নতুন সদস্য রেজিস্ট্রেশন</span>
+                    </div>
+
+                    <form id="clientAdmissionForm" onsubmit="saveClientAdmission(event)">
+                        <!-- স্বয়ংক্রিয় তথ্য -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72;">অফিস ও অ্যাকাউন্ট তথ্য</h4>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px;">
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">User ID:</label>
+                                    <input type="text" id="admUserId" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">Date:</label>
+                                    <input type="date" id="admDate" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">User Name:</label>
+                                    <input type="text" id="admUserName" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">Acc Number:</label>
+                                    <input type="text" id="admAccNumber" readonly style="width:100%; padding:10px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">Branch:</label>
+                                    <input type="text" id="admBranch" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- সদস্যের তথ্য -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72;">সদস্যের তথ্য</h4>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px;">
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">নাম:</label>
+                                    <input type="text" id="admMemName" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">স্বামী/স্ত্রী:</label>
+                                    <input type="text" id="admMemSpouse" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পিতার নাম:</label>
+                                    <input type="text" id="admMemFather" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মায়ের নাম:</label>
+                                    <input type="text" id="admMemMother" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জন্ম তারিখ:</label>
+                                    <input type="date" id="admMemDob" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জাতীয় পরিচয়পত্র নং:</label>
+                                    <input type="text" id="admMemNid" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মোবাইল নং:</label>
+                                    <input type="text" id="admMemMobile" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">ধর্ম:</label>
+                                    <input type="text" id="admMemReligion" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পেশা:</label>
+                                    <input type="text" id="admMemProfession" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">লিঙ্গ:</label>
+                                    <select id="admMemGender" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                        <option value="">নির্বাচন করুন</option>
+                                        <option value="পুরুষ">পুরুষ</option>
+                                        <option value="মহিলা">মহিলা</option>
+                                        <option value="অন্যান্য">অন্যান্য</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">ছবি:</label>
+                                    <input type="file" id="admMemPhoto" accept="image/*" style="width:100%; padding:8px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                </div>
+                            </div>
+                            <div style="margin-top: 14px;">
+                                <label style="display:block; font-weight:bold; margin-bottom:5px;">ঠিকানা:</label>
+                                <textarea id="admMemAddress" rows="2" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; font-family:inherit;"></textarea>
+                            </div>
+                        </div>
+
+                        <!-- নমিনির তথ্য -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72;">নমিনির তথ্য</h4>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px;">
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">নাম:</label>
+                                    <input type="text" id="admNomName" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">স্বামী/স্ত্রী:</label>
+                                    <input type="text" id="admNomSpouse" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পিতার নাম:</label>
+                                    <input type="text" id="admNomFather" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মায়ের নাম:</label>
+                                    <input type="text" id="admNomMother" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জন্ম তারিখ:</label>
+                                    <input type="date" id="admNomDob" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জাতীয় পরিচয়পত্র নং:</label>
+                                    <input type="text" id="admNomNid" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মোবাইল নং:</label>
+                                    <input type="text" id="admNomMobile" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">ধর্ম:</label>
+                                    <input type="text" id="admNomReligion" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পেশা:</label>
+                                    <input type="text" id="admNomProfession" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">লিঙ্গ:</label>
+                                    <select id="admNomGender" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                        <option value="">নির্বাচন করুন</option>
+                                        <option value="পুরুষ">পুরুষ</option>
+                                        <option value="মহিলা">মহিলা</option>
+                                        <option value="অন্যান্য">অন্যান্য</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">ছবি:</label>
+                                    <input type="file" id="admNomPhoto" accept="image/*" style="width:100%; padding:8px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                </div>
+                            </div>
+                            <div style="margin-top: 14px;">
+                                <label style="display:block; font-weight:bold; margin-bottom:5px;">ঠিকানা:</label>
+                                <textarea id="admNomAddress" rows="2" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; font-family:inherit;"></textarea>
+                            </div>
+                        </div>
+
+                        <!-- অঙ্গীকারনামা -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 10px; color: #1e3c72;">সদস্যের অঙ্গীকারনামা</h4>
+                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি সেচ্ছায় এই প্রতিষ্ঠানের সদস্য পদ গ্রহন করছি। আমি এই মর্মে অঙ্গীকার করছি যে, আমি এই প্রতিষ্ঠানের সকল নিয়ম-কানুন মেনে চলতে সম্মতি আছি এবং প্রদত্ত সকল তথ্য সঠিক বলে ঘোষনা করছি।</p>
+
+                            <h4 style="margin: 0 0 10px; color: #1e3c72;">নমিনির অঙ্গীকারনামা</h4>
+                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি ঘোষনা করছি আমার জানা মতে উক্ত ব্যক্তি একজন চরিত্রবান এবং ভাল মানুষ এবং সে প্রতিষ্ঠানে সকল নিয়ম-কানুন মেনে চলবে ও দায়বদ্ধ থাকবে।</p>
+
+                            <label style="display:flex; align-items:center; gap:8px; font-weight:bold; cursor:pointer;">
+                                <input type="checkbox" id="admDeclarationCheck" required>
+                                অঙ্গীকারনামা গ্রহণ করছি
+                            </label>
+                        </div>
+
+                        <!-- ক্লিয়ার ও সেভ বাটন -->
+                        <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+                            <button type="button" onclick="clearClientAdmissionForm()" style="padding: 12px 24px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">ক্লিয়ার</button>
+                            <button type="submit" id="admSaveBtn" style="padding: 12px 28px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">সেভ</button>
+                        </div>
+                    </form>
+                </div>
+            `;
+
+            await populateMemberAutoFields();
+            await refreshSomitiMembersCache();
+        }
+
+        async function clearClientAdmissionForm() {
+            const form = document.getElementById('clientAdmissionForm');
+            if (form) form.reset();
+            await populateMemberAutoFields();
+        }
+
+        async function refreshSomitiMembersCache(force = false) {
+            if (!force && somitiMembersCache.length > 0) {
+                window.somitiMembers = somitiMembersCache;
+                return somitiMembersCache;
+            }
+            try {
+                const snap = await window.getDocs(window.collection(window.db, "members"));
+                const arr = [];
+                snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
+                somitiMembersCache = arr;
+                window.somitiMembers = arr;
+                return arr;
+            } catch (e) {
+                console.error(e);
+                return somitiMembersCache;
+            }
+        }
+
+        // অ্যাপের অন্যান্য মডিউলে ব্যবহারের জন্য গ্লোবাল হেল্পার ফাংশন
+        window.getMemberByAccNumber = async function(accNumber) {
+            const target = String(accNumber || '').trim();
+            if (!target) return null;
+            const list = await refreshSomitiMembersCache();
+            return list.find(m => String(m.accNumber || m.id || '').trim() === target) || null;
+        };
+
+        window.getMemberByNid = async function(nid) {
+            const target = String(nid || '').trim();
+            if (!target) return null;
+            const list = await refreshSomitiMembersCache();
+            return list.find(m => String(m.nid || '').trim() === target) || null;
+        };
+
+        window.getAllMembersForModule = async function() {
+            return await refreshSomitiMembersCache();
+        };
+
+        async function saveClientAdmission(event) {
+            if (event) event.preventDefault();
+            if (isSavingMemberRegistration) return;
+            isSavingMemberRegistration = true;
+
+            const saveBtn = document.getElementById('admSaveBtn');
+            const origText = saveBtn ? saveBtn.innerText : 'সেভ';
+            if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.innerText = 'সেভ হচ্ছে...';
+            }
+
+            try {
+                const nid = document.getElementById('admMemNid').value.trim();
+                const existingMember = await window.getMemberByNid(nid);
+                if (existingMember) {
+                    alert(`এই জাতীয় পরিচয়পত্র (${nid}) দিয়ে ইতিমধ্যে সদস্য রেজিস্ট্রেশন করা আছে। অ্যাকাউন্ট নম্বর: ${existingMember.accNumber}`);
+                    return;
+                }
+
+                const accNumber = (await generateNextNumericMemberAccNo()).replace(/\D/g, '');
+                const [memPhotoBase64, nomPhotoBase64] = await Promise.all([
+                    readAdmissionPhotoAsBase64(document.getElementById('admMemPhoto').files[0]),
+                    readAdmissionPhotoAsBase64(document.getElementById('admNomPhoto').files[0])
+                ]);
+
+                const memberData = {
+                    userId: document.getElementById('admUserId').value.trim(),
+                    date: document.getElementById('admDate').value.trim(),
+                    userName: document.getElementById('admUserName').value.trim(),
+                    accNumber: accNumber,
+                    branch: document.getElementById('admBranch').value.trim(),
+
+                    member: {
+                        name: document.getElementById('admMemName').value.trim(),
+                        spouseName: document.getElementById('admMemSpouse').value.trim(),
+                        fatherName: document.getElementById('admMemFather').value.trim(),
+                        motherName: document.getElementById('admMemMother').value.trim(),
+                        dob: document.getElementById('admMemDob').value,
+                        nid: nid,
+                        mobile: document.getElementById('admMemMobile').value.trim(),
+                        religion: document.getElementById('admMemReligion').value.trim(),
+                        profession: document.getElementById('admMemProfession').value.trim(),
+                        gender: document.getElementById('admMemGender').value,
+                        address: document.getElementById('admMemAddress').value.trim(),
+                        photoBase64: memPhotoBase64
+                    },
+
+                    nominee: {
+                        name: document.getElementById('admNomName').value.trim(),
+                        spouseName: document.getElementById('admNomSpouse').value.trim(),
+                        fatherName: document.getElementById('admNomFather').value.trim(),
+                        motherName: document.getElementById('admNomMother').value.trim(),
+                        dob: document.getElementById('admNomDob').value,
+                        nid: document.getElementById('admNomNid').value.trim(),
+                        mobile: document.getElementById('admNomMobile').value.trim(),
+                        religion: document.getElementById('admNomReligion').value.trim(),
+                        profession: document.getElementById('admNomProfession').value.trim(),
+                        gender: document.getElementById('admNomGender').value,
+                        address: document.getElementById('admNomAddress').value.trim(),
+                        photoBase64: nomPhotoBase64
+                    },
+
+                    name: document.getElementById('admMemName').value.trim(),
+                    nid: nid,
+                    mobile: document.getElementById('admMemMobile').value.trim(),
+                    address: document.getElementById('admMemAddress').value.trim(),
+                    nomineeName: document.getElementById('admNomName').value.trim(),
+                    createdAt: new Date().toISOString()
+                };
+
+                await window.setDoc(window.doc(window.db, "members", accNumber), memberData);
+                await refreshSomitiMembersCache(true);
+
+                alert(`সদস্য রেজিস্ট্রেশন সফল হয়েছে! অ্যাকাউন্ট নম্বর: ${accNumber}`);
+                await clearClientAdmissionForm();
+            } catch (e) {
+                console.error(e);
+                alert('সদস্য রেজিস্ট্রেশন সেভ করতে সমস্যা হয়েছে!');
+            } finally {
+                isSavingMemberRegistration = false;
+                if (saveBtn) {
+                    saveBtn.disabled = false;
+                    saveBtn.innerText = origText;
+                }
+            }
         }
 
         // =========================================================================
