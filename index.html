@@ -608,7 +608,20 @@
             return document.getElementById("mySidebar").style.width === "280px";
         }
 
-        function loadCareerPage(isRestoring = false) {
+        async function isCareerPortalEnabled() {
+            try {
+                const snap = await window.getDoc(window.doc(window.db, "appSettings", "careerConfig"));
+                if (snap.exists() && typeof snap.data().isOpen === "boolean") {
+                    return snap.data().isOpen;
+                }
+                return true;
+            } catch (e) {
+                console.error(e);
+                return true;
+            }
+        }
+
+        async function loadCareerPage(isRestoring = false) {
             if(!isRestoring && sidebarOpenCheck()) toggleSidebar();
             localStorage.setItem('activeModuleKey', 'CAREER');
             localStorage.setItem('activeModuleTitle', 'ক্যারিয়ার ও চাকরির সুযোগ');
@@ -619,6 +632,18 @@
             document.getElementById('formPageTitle').innerText = "ক্যারিয়ার ও চাকরির সুযোগ";
             
             const formArea = document.getElementById('moduleSpecificFormArea');
+            if (!formArea) return;
+
+            const isOpen = await isCareerPortalEnabled();
+            if (!isOpen) {
+                formArea.innerHTML = `
+                    <div style="max-width: 650px; margin: 40px auto; background: #fff5f5; border: 2px solid #fc8181; border-radius: 14px; padding: 30px; text-align: center; color: #742a2a;">
+                        <h3 style="margin-top: 0; color: #c53030;">ক্যারিয়ার আবেদন বর্তমানে বন্ধ আছে</h3>
+                        <p style="margin-bottom: 0; font-size: 15px;">এই মুহূর্তে ক্যারিয়ার সেকশনে প্রবেশ বা নতুন আবেদন জমা দেওয়ার সুযোগ বন্ধ রাখা হয়েছে। অনুগ্রহ করে পরে আবার চেষ্টা করুন।</p>
+                    </div>
+                `;
+                return;
+            }
             formArea.innerHTML = `
             <div style="display: flex; justify-content: flex-end; margin-bottom: 20px;">
                     <div style="background: #eef4ff; padding: 14px 18px; border-radius: 12px; border: 1px solid #90caf9; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
@@ -864,13 +889,26 @@
         }
 
         async function renderHRCareerUI(container) {
+            const currentOpenStatus = await isCareerPortalEnabled();
+            const statusBadgeText = currentOpenStatus ? 'ক্যারিয়ার: ON (খোলা)' : 'ক্যারিয়ার: OFF (বন্ধ)';
+            const statusBtnColor = currentOpenStatus ? '#dc3545' : '#28a745';
+            const toggleBtnText = currentOpenStatus ? 'OFF করুন' : 'ON করুন';
+
             container.innerHTML = `
                 <div style="background: #f8fafc; padding: 20px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 25px;">
                     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px;">
                         <h3 style="margin: 0; color: #1e3c72;">ক্যারিয়ার আবেদন তালিকা ও আবেদন আইডি সার্চ</h3>
-                        <button type="button" onclick="printAllCareerApplicationsList()" style="padding: 10px 20px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
-                            সম্পূর্ণ লিস্ট প্রিন্ট করুন
-                        </button>
+                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                            <span id="careerStatusLabel" style="padding: 8px 14px; border-radius: 8px; font-weight: bold; background: ${currentOpenStatus ? '#e6f4ea' : '#fce8e6'}; color: ${currentOpenStatus ? '#137333' : '#c5221f'};">
+                                ${statusBadgeText}
+                            </span>
+                            <button type="button" onclick="toggleCareerPortalStatus(${!currentOpenStatus})" style="padding: 10px 18px; background: ${statusBtnColor}; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                                ${toggleBtnText}
+                            </button>
+                            <button type="button" onclick="printAllCareerApplicationsList()" style="padding: 10px 20px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                                সম্পূর্ণ লিস্ট প্রিন্ট করুন
+                            </button>
+                        </div>
                     </div>
 
                     <div style="background: #eef4ff; padding: 15px; border-radius: 10px; border: 1px solid #90caf9; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
@@ -1151,6 +1189,24 @@
                 alert('ডিলিট করতে সমস্যা হয়েছে!');
             }
         }
+
+        async function toggleCareerPortalStatus(nextState) {
+            try {
+                await window.setDoc(
+                    window.doc(window.db, "appSettings", "careerConfig"),
+                    { isOpen: Boolean(nextState), updatedAt: new Date().toISOString() },
+                    { merge: true }
+                );
+                alert(nextState ? 'ক্যারিয়ার পেজ ON করা হয়েছে!' : 'ক্যারিয়ার পেজ OFF করা হয়েছে!');
+                const hrContainer = document.getElementById('formArea') || document.getElementById('mainContent');
+                if (hrContainer) {
+                    await renderHRCareerUI(hrContainer);
+                }
+            } catch (e) {
+                console.error(e);
+                alert('স্ট্যাটাস পরিবর্তন করতে সমস্যা হয়েছে!');
+            }
+        }
           function readCareerPhotoBase64(file) {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
@@ -1159,7 +1215,18 @@
                 reader.readAsDataURL(file);
             });
         }
+       let isCareerSubmitting = false;
+
         async function submitCareerApplication() {
+            if (isCareerSubmitting) return;
+            isCareerSubmitting = true;
+
+            const submitBtn = document.querySelector('#careerApplicationFormBox button[type="submit"], button[onclick*="submitCareerApplication"]');
+            const originalBtnText = submitBtn ? submitBtn.innerText : 'আবেদন জমা দিন';
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.innerText = 'জমা হচ্ছে...';
+            } {
             const name = document.getElementById('appName').value.trim();
             const mobile = document.getElementById('appMobile').value.trim();
             const position = document.getElementById('appPosition').value;
@@ -1212,9 +1279,15 @@
                     if (el.id === 'appNationality') el.value = 'বাংলাদেশী';
                     else el.value = '';
                 });
-            } catch (e) {
+           } catch (e) {
                 console.error(e);
                 alert('আবেদন জমা দিতে সমস্যা হয়েছে!');
+            } finally {
+                isCareerSubmitting = false;
+                if (submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.innerText = originalBtnText;
+                }
             }
         }
         let currentSearchedCvData = null;
