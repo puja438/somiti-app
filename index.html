@@ -588,8 +588,10 @@
                 renderHRPermissionUI(formArea);
             } else if (moduleKey === 'Settings-3') {
                 renderBranchManagementUI(formArea);
-           } else if (moduleKey === 'Member-1') {
+          } else if (moduleKey === 'Member-1') {
                 await renderMemberRegistrationUI(formArea);
+            } else if (moduleKey === 'Member-2') {
+                await renderMemberSearchUpdateUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -2091,6 +2093,389 @@
                 alert('সদস্য রেজিস্ট্রেশন সেভ করতে সমস্যা হয়েছে!');
             } finally {
                 isSavingMemberRegistration = false;
+                if (saveBtn) {
+                    saveBtn.disabled = false;
+                    saveBtn.innerText = origText;
+                }
+            }
+        }
+        // =========================================================================
+        // সদস্য ব্যবস্থাপনা: সার্চ/আপডেট (Member-2)
+        // =========================================================================
+        let activeEditMemberRecord = null;
+        let isUpdatingMemberRecord = false;
+
+        async function renderMemberSearchUpdateUI(container) {
+            activeEditMemberRecord = null;
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 12px; border: 1px solid #cbd5e1;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <h3 style="margin: 0; color: #1e3c72;">সদস্য তথ্য সার্চ ও আপডেট</h3>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">CLIENT ADMISSION EDIT</span>
+                    </div>
+
+                    <!-- সার্চ বার -->
+                    <div style="background: #eef4ff; padding: 16px; border-radius: 10px; border: 1px solid #90caf9; margin-bottom: 22px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="memberSearchQueryInput" style="font-weight: bold; color: #1e3c72;">অ্যাকাউন্ট নাম্বার বা এনআইডি:</label>
+                        <input type="text" id="memberSearchQueryInput" placeholder="Acc Number বা NID লিখুন..." style="flex: 1; min-width: 220px; padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white;">
+                        <button type="button" onclick="searchMemberForUpdate()" style="padding: 10px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">সার্চ করুন</button>
+                        <button type="button" onclick="clearMemberSearchUpdateForm()" style="padding: 10px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">ক্লিয়ার</button>
+                    </div>
+
+                    <!-- ভর্তি ফর্ম (সার্চ করলে তথ্য লোড হবে) -->
+                    <form id="memberUpdateAdmissionForm" onsubmit="updateClientAdmission(event)" style="display: none;">
+                        <!-- অফিস ও অ্যাকাউন্ট তথ্য -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72;">অফিস ও অ্যাকাউন্ট তথ্য</h4>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px;">
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">User ID:</label>
+                                    <input type="text" id="updUserId" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">Date:</label>
+                                    <input type="date" id="updDate" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">User Name:</label>
+                                    <input type="text" id="updUserName" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">Acc Number:</label>
+                                    <input type="text" id="updAccNumber" readonly style="width:100%; padding:10px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">Branch:</label>
+                                    <input type="text" id="updBranch" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- সদস্যের তথ্য -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72;">সদস্যের তথ্য</h4>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px;">
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">নাম:</label>
+                                    <input type="text" id="updMemName" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">স্বামী/স্ত্রী:</label>
+                                    <input type="text" id="updMemSpouse" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পিতার নাম:</label>
+                                    <input type="text" id="updMemFather" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মায়ের নাম:</label>
+                                    <input type="text" id="updMemMother" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জন্ম তারিখ:</label>
+                                    <input type="date" id="updMemDob" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জাতীয় পরিচয়পত্র নং:</label>
+                                    <input type="text" id="updMemNid" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মোবাইল নং:</label>
+                                    <input type="text" id="updMemMobile" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">ধর্ম:</label>
+                                    <input type="text" id="updMemReligion" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পেশা:</label>
+                                    <input type="text" id="updMemProfession" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">লিঙ্গ:</label>
+                                    <select id="updMemGender" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                        <option value="">নির্বাচন করুন</option>
+                                        <option value="পুরুষ">পুরুষ</option>
+                                        <option value="মহিলা">মহিলা</option>
+                                        <option value="অন্যান্য">অন্যান্য</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">নতুন ছবি পরিবর্তন (ঐচ্ছিক):</label>
+                                    <input type="file" id="updMemPhoto" accept="image/*" style="width:100%; padding:8px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                    <div id="updMemPhotoPreview" style="margin-top: 8px;"></div>
+                                </div>
+                            </div>
+                            <div style="margin-top: 14px;">
+                                <label style="display:block; font-weight:bold; margin-bottom:5px;">ঠিকানা:</label>
+                                <textarea id="updMemAddress" rows="2" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; font-family:inherit;"></textarea>
+                            </div>
+                        </div>
+
+                        <!-- নমিনির তথ্য -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72;">নমিনির তথ্য</h4>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px;">
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">নাম:</label>
+                                    <input type="text" id="updNomName" required style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">স্বামী/স্ত্রী:</label>
+                                    <input type="text" id="updNomSpouse" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পিতার নাম:</label>
+                                    <input type="text" id="updNomFather" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মায়ের নাম:</label>
+                                    <input type="text" id="updNomMother" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জন্ম তারিখ:</label>
+                                    <input type="date" id="updNomDob" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">জাতীয় পরিচয়পত্র নং:</label>
+                                    <input type="text" id="updNomNid" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">মোবাইল নং:</label>
+                                    <input type="text" id="updNomMobile" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">ধর্ম:</label>
+                                    <input type="text" id="updNomReligion" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">পেশা:</label>
+                                    <input type="text" id="updNomProfession" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">লিঙ্গ:</label>
+                                    <select id="updNomGender" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                        <option value="">নির্বাচন করুন</option>
+                                        <option value="পুরুষ">পুরুষ</option>
+                                        <option value="মহিলা">মহিলা</option>
+                                        <option value="অন্যান্য">অন্যান্য</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px;">নতুন ছবি পরিবর্তন (ঐচ্ছিক):</label>
+                                    <input type="file" id="updNomPhoto" accept="image/*" style="width:100%; padding:8px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                    <div id="updNomPhotoPreview" style="margin-top: 8px;"></div>
+                                </div>
+                            </div>
+                            <div style="margin-top: 14px;">
+                                <label style="display:block; font-weight:bold; margin-bottom:5px;">ঠিকানা:</label>
+                                <textarea id="updNomAddress" rows="2" style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; font-family:inherit;"></textarea>
+                            </div>
+                        </div>
+
+                        <!-- অঙ্গীকারনামা -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                            <h4 style="margin: 0 0 10px; color: #1e3c72;">সদস্যের অঙ্গীকারনামা</h4>
+                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি সেচ্ছায় এই প্রতিষ্ঠানের সদস্য পদ গ্রহন করছি। আমি এই মর্মে অঙ্গীকার করছি যে, আমি এই প্রতিষ্ঠানের সকল নিয়ম-কানুন মেনে চলতে সম্মতি আছি এবং প্রদত্ত সকল তথ্য সঠিক বলে ঘোষনা করছি।</p>
+
+                            <h4 style="margin: 0 0 10px; color: #1e3c72;">নমিনির অঙ্গীকারনামা</h4>
+                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি ঘোষনা করছি আমার জানা মতে উক্ত ব্যক্তি একজন চরিত্রবান এবং ভাল মানুষ এবং সে প্রতিষ্ঠানে সকল নিয়ম-কানুন মেনে চলবে ও দায়বদ্ধ থাকবে।</p>
+
+                            <label style="display:flex; align-items:center; gap:8px; font-weight:bold; cursor:pointer;">
+                                <input type="checkbox" id="updDeclarationCheck" checked required>
+                                অঙ্গীকারনামা গ্রহণ করছি
+                            </label>
+                        </div>
+
+                        <!-- ক্লিয়ার ও সেভ বাটন -->
+                        <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+                            <button type="button" onclick="clearMemberSearchUpdateForm()" style="padding: 12px 24px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">ক্লিয়ার</button>
+                            <button type="submit" id="updSaveBtn" style="padding: 12px 28px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">আপডেট সেভ করুন</button>
+                        </div>
+                    </form>
+                </div>
+            `;
+
+            await refreshSomitiMembersCache(true);
+        }
+
+        async function searchMemberForUpdate() {
+            const query = (document.getElementById('memberSearchQueryInput').value || '').trim();
+            if (!query) {
+                alert('অনুগ্রহ করে অ্যাকাউন্ট নাম্বার বা এনআইডি নাম্বার লিখুন!');
+                return;
+            }
+
+            const allMembers = await refreshSomitiMembersCache(true);
+            const matched = allMembers.find(m => {
+                const acc = String(m.accNumber || m.id || '').trim();
+                const nid = String(m.nid || (m.member && m.member.nid) || '').trim();
+                return acc === query || nid === query;
+            });
+
+            if (!matched) {
+                alert('এই অ্যাকাউন্ট নাম্বার বা এনআইডিতে কোনো সদস্য পাওয়া যায়নি!');
+                return;
+            }
+
+            activeEditMemberRecord = matched;
+            const mem = matched.member || {};
+            const nom = matched.nominee || {};
+
+            document.getElementById('updUserId').value = matched.userId || '';
+            document.getElementById('updDate').value = matched.date || '';
+            document.getElementById('updUserName').value = matched.userName || '';
+            document.getElementById('updAccNumber').value = matched.accNumber || matched.id || '';
+            document.getElementById('updBranch').value = matched.branch || '';
+
+            document.getElementById('updMemName').value = mem.name || matched.name || '';
+            document.getElementById('updMemSpouse').value = mem.spouseName || '';
+            document.getElementById('updMemFather').value = mem.fatherName || '';
+            document.getElementById('updMemMother').value = mem.motherName || '';
+            document.getElementById('updMemDob').value = mem.dob || '';
+            document.getElementById('updMemNid').value = mem.nid || matched.nid || '';
+            document.getElementById('updMemMobile').value = mem.mobile || matched.mobile || '';
+            document.getElementById('updMemReligion').value = mem.religion || '';
+            document.getElementById('updMemProfession').value = mem.profession || '';
+            document.getElementById('updMemGender').value = mem.gender || '';
+            document.getElementById('updMemAddress').value = mem.address || matched.address || '';
+
+            const memPhotoBox = document.getElementById('updMemPhotoPreview');
+            memPhotoBox.innerHTML = mem.photoBase64
+                ? `<img src="${mem.photoBase64}" alt="Member Photo" style="width: 75px; height: 85px; object-fit: cover; border-radius: 6px; border: 1px solid #cbd5e1;">`
+                : `<span style="font-size: 12px; color: #64748b;">আগের ছবি নেই</span>`;
+
+            document.getElementById('updNomName').value = nom.name || matched.nomineeName || '';
+            document.getElementById('updNomSpouse').value = nom.spouseName || '';
+            document.getElementById('updNomFather').value = nom.fatherName || '';
+            document.getElementById('updNomMother').value = nom.motherName || '';
+            document.getElementById('updNomDob').value = nom.dob || '';
+            document.getElementById('updNomNid').value = nom.nid || '';
+            document.getElementById('updNomMobile').value = nom.mobile || '';
+            document.getElementById('updNomReligion').value = nom.religion || '';
+            document.getElementById('updNomProfession').value = nom.profession || '';
+            document.getElementById('updNomGender').value = nom.gender || '';
+            document.getElementById('updNomAddress').value = nom.address || '';
+
+            const nomPhotoBox = document.getElementById('updNomPhotoPreview');
+            nomPhotoBox.innerHTML = nom.photoBase64
+                ? `<img src="${nom.photoBase64}" alt="Nominee Photo" style="width: 75px; height: 85px; object-fit: cover; border-radius: 6px; border: 1px solid #cbd5e1;">`
+                : `<span style="font-size: 12px; color: #64748b;">আগের ছবি নেই</span>`;
+
+            document.getElementById('updDeclarationCheck').checked = true;
+            document.getElementById('memberUpdateAdmissionForm').style.display = 'block';
+        }
+
+        function clearMemberSearchUpdateForm() {
+            activeEditMemberRecord = null;
+            const searchInput = document.getElementById('memberSearchQueryInput');
+            if (searchInput) searchInput.value = '';
+
+            const form = document.getElementById('memberUpdateAdmissionForm');
+            if (form) {
+                form.reset();
+                form.style.display = 'none';
+            }
+            const memPreview = document.getElementById('updMemPhotoPreview');
+            const nomPreview = document.getElementById('updNomPhotoPreview');
+            if (memPreview) memPreview.innerHTML = '';
+            if (nomPreview) nomPreview.innerHTML = '';
+        }
+
+        async function updateClientAdmission(event) {
+            if (event) event.preventDefault();
+            if (!activeEditMemberRecord) {
+                alert('প্রথমে সদস্য সার্চ করে লোড করুন!');
+                return;
+            }
+            if (isUpdatingMemberRecord) return;
+            isUpdatingMemberRecord = true;
+
+            const saveBtn = document.getElementById('updSaveBtn');
+            const origText = saveBtn ? saveBtn.innerText : 'আপডেট সেভ করুন';
+            if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.innerText = 'আপডেট হচ্ছে...';
+            }
+
+            try {
+                const accNumber = String(activeEditMemberRecord.accNumber || activeEditMemberRecord.id).trim();
+                const newNid = document.getElementById('updMemNid').value.trim();
+
+                const allMembers = await refreshSomitiMembersCache(true);
+                const duplicateNidMember = allMembers.find(m => {
+                    const mAcc = String(m.accNumber || m.id || '').trim();
+                    const mNid = String(m.nid || (m.member && m.member.nid) || '').trim();
+                    return mNid === newNid && mAcc !== accNumber;
+                });
+
+                if (duplicateNidMember) {
+                    alert(`এই জাতীয় পরিচয়পত্র (${newNid}) ইতিমধ্যে অন্য সদস্যের (Acc: ${duplicateNidMember.accNumber}) নামে নিবন্ধিত!`);
+                    return;
+                }
+
+                const oldMem = activeEditMemberRecord.member || {};
+                const oldNom = activeEditMemberRecord.nominee || {};
+
+                const newMemFile = document.getElementById('updMemPhoto').files[0];
+                const newNomFile = document.getElementById('updNomPhoto').files[0];
+
+                const [memPhotoBase64, nomPhotoBase64] = await Promise.all([
+                    newMemFile ? readAdmissionPhotoAsBase64(newMemFile) : Promise.resolve(oldMem.photoBase64 || ''),
+                    newNomFile ? readAdmissionPhotoAsBase64(newNomFile) : Promise.resolve(oldNom.photoBase64 || '')
+                ]);
+
+                const updatedData = {
+                    ...activeEditMemberRecord,
+                    accNumber: accNumber,
+                    member: {
+                        name: document.getElementById('updMemName').value.trim(),
+                        spouseName: document.getElementById('updMemSpouse').value.trim(),
+                        fatherName: document.getElementById('updMemFather').value.trim(),
+                        motherName: document.getElementById('updMemMother').value.trim(),
+                        dob: document.getElementById('updMemDob').value,
+                        nid: newNid,
+                        mobile: document.getElementById('updMemMobile').value.trim(),
+                        religion: document.getElementById('updMemReligion').value.trim(),
+                        profession: document.getElementById('updMemProfession').value.trim(),
+                        gender: document.getElementById('updMemGender').value,
+                        address: document.getElementById('updMemAddress').value.trim(),
+                        photoBase64: memPhotoBase64
+                    },
+                    nominee: {
+                        name: document.getElementById('updNomName').value.trim(),
+                        spouseName: document.getElementById('updNomSpouse').value.trim(),
+                        fatherName: document.getElementById('updNomFather').value.trim(),
+                        motherName: document.getElementById('updNomMother').value.trim(),
+                        dob: document.getElementById('updNomDob').value,
+                        nid: document.getElementById('updNomNid').value.trim(),
+                        mobile: document.getElementById('updNomMobile').value.trim(),
+                        religion: document.getElementById('updNomReligion').value.trim(),
+                        profession: document.getElementById('updNomProfession').value.trim(),
+                        gender: document.getElementById('updNomGender').value,
+                        address: document.getElementById('updNomAddress').value.trim(),
+                        photoBase64: nomPhotoBase64
+                    },
+                    name: document.getElementById('updMemName').value.trim(),
+                    nid: newNid,
+                    mobile: document.getElementById('updMemMobile').value.trim(),
+                    address: document.getElementById('updMemAddress').value.trim(),
+                    nomineeName: document.getElementById('updNomName').value.trim(),
+                    updatedAt: new Date().toISOString()
+                };
+
+                delete updatedData.id;
+
+                await window.setDoc(window.doc(window.db, "members", accNumber), updatedData);
+                await refreshSomitiMembersCache(true);
+
+                alert(`সদস্য তথ্য সফলভাবে আপডেট করা হয়েছে! অ্যাকাউন্ট নম্বর: ${accNumber}`);
+                clearMemberSearchUpdateForm();
+            } catch (e) {
+                console.error(e);
+                alert('সদস্য তথ্য আপডেট করতে সমস্যা হয়েছে!');
+            } finally {
+                isUpdatingMemberRecord = false;
                 if (saveBtn) {
                     saveBtn.disabled = false;
                     saveBtn.innerText = origText;
