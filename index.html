@@ -588,10 +588,12 @@
                 renderHRPermissionUI(formArea);
             } else if (moduleKey === 'Settings-3') {
                 renderBranchManagementUI(formArea);
-          } else if (moduleKey === 'Member-1') {
+         } else if (moduleKey === 'Member-1') {
                 await renderMemberRegistrationUI(formArea);
             } else if (moduleKey === 'Member-2') {
                 await renderMemberSearchUpdateUI(formArea);
+            } else if (moduleKey === 'Member-3') {
+                await renderMemberListUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -2481,6 +2483,236 @@
                     saveBtn.innerText = origText;
                 }
             }
+        }
+        // =========================================================================
+        // সদস্য ব্যবস্থাপনা: সদস্য লিস্ট (Member-3) - সম্পূর্ণ কোড
+        // =========================================================================
+        let sortedAllMembersList = [];
+        let isMemberListOpened = false;
+
+        function sortMembersByAccSerial(list) {
+            return [...list].sort((a, b) => {
+                const numA = parseInt(String(a.accNumber || a.id || '0').replace(/\D/g, ''), 10) || 0;
+                const numB = parseInt(String(b.accNumber || b.id || '0').replace(/\D/g, ''), 10) || 0;
+                return numA - numB;
+            });
+        }
+
+        async function renderMemberListUI(container) {
+            isMemberListOpened = false;
+            sortedAllMembersList = [];
+
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 22px; border-radius: 12px; border: 1px solid #cbd5e1;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 18px;">
+                        <h3 style="margin: 0; color: #1e3c72;">সকল সদস্যের তালিকা (অ্যাকাউন্ট সিরিয়াল অনুযায়ী)</h3>
+                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                            <span id="memberTotalCountBadge" style="display: none; background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">মোট সদস্য: 0</span>
+                            <button type="button" id="memberListRequestBtn" onclick="openMemberListOnRequest()" style="padding: 10px 22px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 14px;">
+                                রিকোয়েস্ট
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="memberListLockedNotice" style="background: #fff8e1; border: 1px solid #ffe082; color: #795548; padding: 18px; border-radius: 10px; text-align: center; font-weight: bold;">
+                        সদস্য লিস্ট দেখতে উপরের "রিকোয়েস্ট" বাটনে চাপ দিন।
+                    </div>
+
+                    <div id="memberListContentSection" style="display: none;">
+                        <div style="background: #eef4ff; padding: 15px; border-radius: 10px; border: 1px solid #90caf9; margin-bottom: 18px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                            <label for="memberListMultiSearchInput" style="font-weight: bold; color: #1e3c72;">Acc Number বা NID (একাধিক দিতে কমা দিন):</label>
+                            <input type="text" id="memberListMultiSearchInput" placeholder="যেমন: 100001, 100003 বা NID..." style="flex: 1; min-width: 240px; padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white;">
+                            <button type="button" onclick="searchAndBringMembersToTop()" style="padding: 10px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">সার্চ</button>
+                            <button type="button" onclick="clearMemberListSearch()" style="padding: 10px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">ক্লিয়ার</button>
+                        </div>
+
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 3100px; border-collapse: collapse; font-size: 13px;">
+                                <thead>
+                                    <tr>
+                                        <th>ক্রমিক</th>
+                                        <th>Acc Number</th>
+                                        <th>Branch</th>
+                                        <th>Date</th>
+                                        <th>User ID</th>
+                                        <th>User Name</th>
+                                        <th>সদস্যের ছবি</th>
+                                        <th>সদস্যের নাম</th>
+                                        <th>স্বামী/স্ত্রী</th>
+                                        <th>পিতার নাম</th>
+                                        <th>মায়ের নাম</th>
+                                        <th>জন্ম তারিখ</th>
+                                        <th>জাতীয় পরিচয়পত্র নং</th>
+                                        <th>মোবাইল নং</th>
+                                        <th>ধর্ম</th>
+                                        <th>পেশা</th>
+                                        <th>লিঙ্গ</th>
+                                        <th>সদস্যের ঠিকানা</th>
+                                        <th>নমিনির ছবি</th>
+                                        <th>নমিনির নাম</th>
+                                        <th>নমিনির স্বামী/স্ত্রী</th>
+                                        <th>নমিনির পিতার নাম</th>
+                                        <th>নমিনির মায়ের নাম</th>
+                                        <th>নমিনির জন্ম তারিখ</th>
+                                        <th>নমিনির NID</th>
+                                        <th>নমিনির মোবাইল</th>
+                                        <th>নমিনির ধর্ম</th>
+                                        <th>নমিনির পেশা</th>
+                                        <th>নমিনির লিঙ্গ</th>
+                                        <th>নমিনির ঠিকানা</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="memberFullListTableBody">
+                                    <tr><td colspan="30" style="padding: 16px; text-align: center;">লোড হচ্ছে...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        async function openMemberListOnRequest() {
+            const reqBtn = document.getElementById('memberListRequestBtn');
+            const origText = reqBtn ? reqBtn.innerText : 'রিকোয়েস্ট';
+            if (reqBtn) {
+                reqBtn.disabled = true;
+                reqBtn.innerText = 'লোড হচ্ছে...';
+            }
+
+            try {
+                const rawMembers = await refreshSomitiMembersCache(true);
+                sortedAllMembersList = sortMembersByAccSerial(rawMembers);
+                isMemberListOpened = true;
+
+                const noticeEl = document.getElementById('memberListLockedNotice');
+                const contentEl = document.getElementById('memberListContentSection');
+                const badgeEl = document.getElementById('memberTotalCountBadge');
+
+                if (noticeEl) noticeEl.style.display = 'none';
+                if (contentEl) contentEl.style.display = 'block';
+                if (badgeEl) badgeEl.style.display = 'inline-block';
+
+                renderMemberListRows(sortedAllMembersList, new Set());
+            } catch (e) {
+                console.error(e);
+                alert('সদস্য লিস্ট লোড করতে সমস্যা হয়েছে!');
+            } finally {
+                if (reqBtn) {
+                    reqBtn.disabled = false;
+                    reqBtn.innerText = origText;
+                }
+            }
+        }
+
+        function renderMemberListRows(membersToRender, highlightedAccSet) {
+            const tbody = document.getElementById('memberFullListTableBody');
+            const badge = document.getElementById('memberTotalCountBadge');
+            if (badge) badge.innerText = `মোট সদস্য: ${membersToRender.length}`;
+            if (!tbody) return;
+
+            tbody.innerHTML = '';
+            if (!membersToRender || membersToRender.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="30" style="padding: 16px; text-align: center; color: #64748b;">কোনো সদস্য পাওয়া যায়নি</td></tr>`;
+                return;
+            }
+
+            membersToRender.forEach((item, index) => {
+                const mem = item.member || {};
+                const nom = item.nominee || {};
+                const accStr = String(item.accNumber || item.id || '').trim();
+                const isPinned = highlightedAccSet && highlightedAccSet.has(accStr);
+                const rowBg = isPinned ? 'background-color: #fff8db;' : '';
+
+                const memPhoto = mem.photoBase64
+                    ? `<img src="${mem.photoBase64}" alt="Member" style="width: 44px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid #cbd5e1;">`
+                    : '-';
+                const nomPhoto = nom.photoBase64
+                    ? `<img src="${nom.photoBase64}" alt="Nominee" style="width: 44px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid #cbd5e1;">`
+                    : '-';
+
+                tbody.innerHTML += `
+                    <tr style="${rowBg}">
+                        <td style="font-weight: bold;">${index + 1}</td>
+                        <td style="font-weight: bold; color: #1e3c72;">${accStr || '-'}</td>
+                        <td>${item.branch || '-'}</td>
+                        <td>${item.date || '-'}</td>
+                        <td>${item.userId || '-'}</td>
+                        <td>${item.userName || '-'}</td>
+                        <td>${memPhoto}</td>
+                        <td style="font-weight: bold;">${mem.name || item.name || '-'}</td>
+                        <td>${mem.spouseName || '-'}</td>
+                        <td>${mem.fatherName || '-'}</td>
+                        <td>${mem.motherName || '-'}</td>
+                        <td>${mem.dob || '-'}</td>
+                        <td style="font-weight: bold;">${mem.nid || item.nid || '-'}</td>
+                        <td>${mem.mobile || item.mobile || '-'}</td>
+                        <td>${mem.religion || '-'}</td>
+                        <td>${mem.profession || '-'}</td>
+                        <td>${mem.gender || '-'}</td>
+                        <td>${mem.address || item.address || '-'}</td>
+                        <td>${nomPhoto}</td>
+                        <td style="font-weight: bold;">${nom.name || item.nomineeName || '-'}</td>
+                        <td>${nom.spouseName || '-'}</td>
+                        <td>${nom.fatherName || '-'}</td>
+                        <td>${nom.motherName || '-'}</td>
+                        <td>${nom.dob || '-'}</td>
+                        <td>${nom.nid || '-'}</td>
+                        <td>${nom.mobile || '-'}</td>
+                        <td>${nom.religion || '-'}</td>
+                        <td>${nom.profession || '-'}</td>
+                        <td>${nom.gender || '-'}</td>
+                        <td>${nom.address || '-'}</td>
+                    </tr>
+                `;
+            });
+        }
+
+        function searchAndBringMembersToTop() {
+            const rawInput = (document.getElementById('memberListMultiSearchInput').value || '').trim();
+            if (!rawInput) {
+                alert('অনুগ্রহ করে এক বা একাধিক অ্যাকাউন্ট নাম্বার অথবা এনআইডি লিখুন!');
+                return;
+            }
+
+            const tokens = rawInput
+                .split(/[\s,]+/)
+                .map(t => t.trim())
+                .filter(Boolean);
+
+            if (tokens.length === 0) return;
+
+            const tokenSet = new Set(tokens);
+            const matched = [];
+            const remaining = [];
+            const matchedAccSet = new Set();
+
+            sortedAllMembersList.forEach(item => {
+                const acc = String(item.accNumber || item.id || '').trim();
+                const nid = String(item.nid || (item.member && item.member.nid) || '').trim();
+
+                if (tokenSet.has(acc) || (nid && tokenSet.has(nid))) {
+                    matched.push(item);
+                    matchedAccSet.add(acc);
+                } else {
+                    remaining.push(item);
+                }
+            });
+
+            if (matched.length === 0) {
+                alert('প্রদত্ত অ্যাকাউন্ট নাম্বার বা এনআইডিতে কোনো সদস্য পাওয়া যায়নি!');
+                return;
+            }
+
+            const sortedMatched = sortMembersByAccSerial(matched);
+            const sortedRemaining = sortMembersByAccSerial(remaining);
+            renderMemberListRows([...sortedMatched, ...sortedRemaining], matchedAccSet);
+        }
+
+        function clearMemberListSearch() {
+            const input = document.getElementById('memberListMultiSearchInput');
+            if (input) input.value = '';
+            renderMemberListRows(sortedAllMembersList, new Set());
         }
 
         // =========================================================================
