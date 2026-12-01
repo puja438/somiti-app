@@ -594,10 +594,12 @@
                 await renderMemberSearchUpdateUI(formArea);
             } else if (moduleKey === 'Member-3') {
                 await renderMemberListUI(formArea);
-            } else if (moduleKey === 'Member-4') {
+           } else if (moduleKey === 'Member-4') {
                 await renderMemberProfileUI(formArea);
             } else if (moduleKey === 'Member-5') {
                 await renderMemberTransferUI(formArea);
+            } else if (moduleKey === 'Deposit-1') {
+                await renderNewDepositUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -3378,6 +3380,457 @@
             if (targetBranchEl) targetBranchEl.value = '';
 
             renderTransferSearchListTable([]);
+        }
+        // =========================================================================
+        // ডিপোজিট ব্যবস্থাপনা: নতুন ডিপোজিট (Deposit-1)
+        // =========================================================================
+        let activeDepositMemberRecord = null;
+        let isSavingNewDeposit = false;
+        let somitiDepositsCache = [];
+
+        const BANGLA_YEAR_WORDS = [
+            "এক", "দুই", "তিন", "চার", "পাঁচ", "ছয়", "সাত", "আট", "নয়", "দশ",
+            "এগারো", "বারো", "তেরো", "চৌদ্দ", "পনেরো", "ষোল", "সতেরো", "আঠারো", "উনিশ", "বিশ",
+            "একুশ", "বাইশ", "তেইশ", "চব্বিশ", "পঁচিশ", "ছাব্বিশ", "সাতাশ", "আঠাশ", "উনত্রিশ", "ত্রিশ",
+            "একত্রিশ", "বত্রিশ", "তেত্রিশ", "চৌত্রিশ", "পঁয়ত্রিশ", "ছত্রিশ", "সাঁইত্রিশ", "আটত্রিশ", "উনচল্লিশ", "চল্লিশ",
+            "একচল্লিশ", "বিয়াল্লিশ", "তেতাল্লিশ", "চুয়াল্লিশ", "পঁয়তাল্লিশ", "ছেচল্লিশ", "সাতচল্লিশ", "আটচল্লিশ", "উনপঞ্চাশ", "পঞ্চাশ"
+        ];
+
+        function buildFiftyYearOptionsHtml() {
+            return BANGLA_YEAR_WORDS
+                .map((word, idx) => `<option value="${word} বছর">${idx + 1} — ${word} বছর</option>`)
+                .join('');
+        }
+
+        async function generateNextDepositAccNumber() {
+            let maxSeq = 200000;
+            try {
+                const snap = await window.getDocs(window.collection(window.db, "deposits"));
+                snap.forEach(docSnap => {
+                    const data = docSnap.data() || {};
+                    const digits = String(data.depositAccNumber || docSnap.id || '').replace(/\D/g, '');
+                    if (digits) {
+                        const num = parseInt(digits, 10);
+                        if (!Number.isNaN(num) && num > maxSeq) {
+                            maxSeq = num;
+                        }
+                    }
+                });
+            } catch (e) {
+                console.error(e);
+            }
+            return String(maxSeq + 1);
+        }
+
+        async function refreshSomitiDepositsCache(force = false) {
+            if (!force && somitiDepositsCache.length > 0) {
+                window.somitiDeposits = somitiDepositsCache;
+                return somitiDepositsCache;
+            }
+            try {
+                const snap = await window.getDocs(window.collection(window.db, "deposits"));
+                const arr = [];
+                snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
+                somitiDepositsCache = arr;
+                window.somitiDeposits = arr;
+                return arr;
+            } catch (e) {
+                console.error(e);
+                return somitiDepositsCache;
+            }
+        }
+
+        window.getAllDepositsForModule = async function() {
+            return await refreshSomitiDepositsCache();
+        };
+
+        async function populateDepositTopBarAutoFields() {
+            const userInfo = getActiveSomitiUserInfo();
+            const todayStr = new Date().toISOString().split('T')[0];
+            const nextDepositAcc = await generateNextDepositAccNumber();
+
+            const elUserId = document.getElementById('depUserId');
+            const elUserName = document.getElementById('depUserName');
+            const elBranch = document.getElementById('depBranch');
+            const elStatus = document.getElementById('depStatus');
+            const elDate = document.getElementById('depDate');
+            const elDepAcc = document.getElementById('depAccountNumber');
+
+            if (elUserId) elUserId.value = userInfo.userId;
+            if (elUserName) elUserName.value = userInfo.userName;
+            if (elBranch) elBranch.value = userInfo.branch;
+            if (elStatus) elStatus.value = 'Active';
+            if (elDate) elDate.value = todayStr;
+            if (elDepAcc) elDepAcc.value = nextDepositAcc;
+        }
+
+        function buildDepositMemberNomineeCardHtml(record) {
+            const mem = record.member || {};
+            const nom = record.nominee || {};
+            const memAcc = record.accNumber || record.id || '-';
+            const memStatus = record.status === 'Inactive' ? 'Inactive' : 'Active';
+
+            const memPhoto = mem.photoBase64
+                ? `<img src="${mem.photoBase64}" alt="Member Photo" style="width: 96px; height: 110px; object-fit: cover; border-radius: 10px; border: 2px solid #1e3c72;">`
+                : `<div style="width: 96px; height: 110px; border: 1px dashed #94a3b8; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #64748b; font-size: 12px; background: #f8fafc;">ছবি নেই</div>`;
+
+            const nomPhoto = nom.photoBase64
+                ? `<img src="${nom.photoBase64}" alt="Nominee Photo" style="width: 96px; height: 110px; object-fit: cover; border-radius: 10px; border: 2px solid #0d9488;">`
+                : `<div style="width: 96px; height: 110px; border: 1px dashed #94a3b8; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #64748b; font-size: 12px; background: #f8fafc;">ছবি নেই</div>`;
+
+            return `
+                <!-- সদস্যের তথ্য কার্ড -->
+                <div style="background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 18px; margin-bottom: 18px; box-shadow: 0 4px 12px rgba(0,0,0,0.04);">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 16px;">
+                        <div style="display: flex; align-items: center; gap: 14px;">
+                            ${memPhoto}
+                            <div>
+                                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                    <h4 style="margin: 0; color: #1e3c72; font-size: 19px;">সদস্যের তথ্য: ${mem.name || record.name || '-'}</h4>
+                                    <span style="background: #dcfce7; color: #15803d; padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: bold;">${memStatus}</span>
+                                </div>
+                                <p style="margin: 4px 0 0; font-size: 13px; color: #475569;">
+                                    <b>সদস্য Acc No:</b> <span style="color: #1e3c72; font-weight: bold;">${memAcc}</span> |
+                                    <b>NID:</b> <b>${mem.nid || record.nid || '-'}</b> |
+                                    <b>মোবাইল:</b> ${mem.mobile || record.mobile || '-'}
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; font-size: 14px;">
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">স্বামী/স্ত্রী</span>
+                            <b>${mem.spouseName || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">পিতার নাম</span>
+                            <b>${mem.fatherName || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">মায়ের নাম</span>
+                            <b>${mem.motherName || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">জন্ম তারিখ</span>
+                            <b>${mem.dob || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">ধর্ম</span>
+                            <b>${mem.religion || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">পেশা</span>
+                            <b>${mem.profession || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">লিঙ্গ</span>
+                            <b>${mem.gender || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0; grid-column: span 2;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">সদস্যের ঠিকানা</span>
+                            <b>${mem.address || record.address || '-'}</b>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- নমিনির তথ্য কার্ড -->
+                <div style="background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 18px; box-shadow: 0 4px 12px rgba(0,0,0,0.04);">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 16px;">
+                        <div style="display: flex; align-items: center; gap: 14px;">
+                            ${nomPhoto}
+                            <div>
+                                <h4 style="margin: 0; color: #0f766e; font-size: 19px;">নমিনির তথ্য: ${nom.name || record.nomineeName || '-'}</h4>
+                                <p style="margin: 4px 0 0; font-size: 13px; color: #475569;">
+                                    <b>নমিনির NID:</b> <b>${nom.nid || '-'}</b> |
+                                    <b>মোবাইল:</b> ${nom.mobile || '-'}
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; font-size: 14px;">
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">স্বামী/স্ত্রী</span>
+                            <b>${nom.spouseName || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">পিতার নাম</span>
+                            <b>${nom.fatherName || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">মায়ের নাম</span>
+                            <b>${nom.motherName || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">জন্ম তারিখ</span>
+                            <b>${nom.dob || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">ধর্ম</span>
+                            <b>${nom.religion || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">পেশা</span>
+                            <b>${nom.profession || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">লিঙ্গ</span>
+                            <b>${nom.gender || '-'}</b>
+                        </div>
+                        <div style="background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0; grid-column: span 2;">
+                            <span style="color: #64748b; font-size: 12px; display: block;">নমিনির ঠিকানা</span>
+                            <b>${nom.address || '-'}</b>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        async function renderNewDepositUI(container) {
+            activeDepositMemberRecord = null;
+            const yearOptionsHtml = buildFiftyYearOptionsHtml();
+
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <!-- মডিউল হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">ডিপোজিট ব্যবস্থাপনা — নতুন ডিপোজিট</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">শুধুমাত্র Active সদস্যের অ্যাকাউন্ট নাম্বার বা NID দিয়ে সার্চ করে ডিপোজিট খুলুন</p>
+                        </div>
+                        <div style="display: flex; align-items: center; gap: 8px;">
+                            <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">NEW DEPOSIT</span>
+                        </div>
+                    </div>
+
+                    <!-- সার্চ ও ক্লিয়ার বার -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="depositMemberSearchInput" style="font-weight: bold; color: #1e3c72;">সদস্যের Acc Number বা NID:</label>
+                        <input type="text" id="depositMemberSearchInput" placeholder="অ্যাকাউন্ট নাম্বার বা এনআইডি লিখুন..." style="flex: 1; min-width: 220px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                        <button type="button" onclick="searchActiveMemberForDeposit()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            সার্চ করুন
+                        </button>
+                        <button type="button" onclick="clearNewDepositModule()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            ক্লিয়ার
+                        </button>
+                    </div>
+
+                    <!-- ১ম সারি: অটোমেটিক তথ্য -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 18px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">অটোমেটিক ইউজার ও ডিপোজিট তথ্য</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ইউজার আইডি:</label>
+                                <input type="text" id="depUserId" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ইউজার নাম:</label>
+                                <input type="text" id="depUserName" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ব্রাঞ্চ:</label>
+                                <input type="text" id="depBranch" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">স্ট্যাটাস:</label>
+                                <input type="text" id="depStatus" readonly style="width:100%; padding:10px; border:1px solid #86efac; border-radius:8px; box-sizing:border-box; background:#dcfce7; color:#15803d; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">তারিখ:</label>
+                                <input type="date" id="depDate" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ডিপোজিট নং:</label>
+                                <input type="text" id="depAccountNumber" readonly style="width:100%; padding:10px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- ২য় সারি: ডিপোজিটের ধরন, মেয়াদ, ইন্টারেস্ট ও ডিপোজিট টাকা -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">ডিপোজিট শর্তাবলি</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
+                            <div>
+                                <label for="depTypeInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ডিপোজিটের ধরন:</label>
+                                <input type="text" id="depTypeInput" list="depositTypeDatalist" placeholder="এককালীন সিলেক্ট বা লিখুন..." style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                <datalist id="depositTypeDatalist">
+                                    <option value="এককালীন">এককালীন</option>
+                                </datalist>
+                            </div>
+
+                            <div>
+                                <label for="depTenureSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ (১ থেকে ৫০ বছর):</label>
+                                <select id="depTenureSelect" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                    <option value="">মেয়াদ নির্বাচন করুন...</option>
+                                    ${yearOptionsHtml}
+                                </select>
+                            </div>
+
+                            <div>
+                                <label for="depInterestInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ইন্টারেস্ট (%):</label>
+                                <input type="text" id="depInterestInput" placeholder="যেমন: ১০% বা 10" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+
+                            <div>
+                                <label for="depAmountInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ডিপোজিট পরিমাণ (টাকা):</label>
+                                <input type="number" id="depAmountInput" min="0" step="any" placeholder="টাকার পরিমাণ..." style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- সদস্য ও নমিনির তথ্য এরিয়া -->
+                    <div id="depositMemberNomineeSection" style="display: none; margin-bottom: 22px;"></div>
+
+                    <!-- সেভ বাটন -->
+                    <div style="display: flex; justify-content: flex-end; gap: 12px; flex-wrap: wrap;">
+                        <button type="button" onclick="clearNewDepositModule()" style="padding: 12px 22px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                            ক্লিয়ার
+                        </button>
+                        <button type="button" id="saveNewDepositBtn" onclick="saveNewDepositRecord()" style="padding: 12px 30px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 16px;">
+                            সেভ
+                        </button>
+                    </div>
+                </div>
+            `;
+
+            await populateDepositTopBarAutoFields();
+            await refreshSomitiMembersCache(true);
+            await refreshSomitiDepositsCache(true);
+        }
+
+        async function searchActiveMemberForDeposit() {
+            const query = (document.getElementById('depositMemberSearchInput').value || '').trim();
+            if (!query) {
+                alert('অনুগ্রহ করে সদস্যের অ্যাকাউন্ট নাম্বার অথবা এনআইডি লিখুন!');
+                return;
+            }
+
+            const allMembers = await refreshSomitiMembersCache(true);
+            const matched = allMembers.find(m => {
+                const acc = String(m.accNumber || m.id || '').trim();
+                const nid = String(m.nid || (m.member && m.member.nid) || '').trim();
+                return acc === query || nid === query;
+            });
+
+            if (!matched) {
+                activeDepositMemberRecord = null;
+                document.getElementById('depositMemberNomineeSection').style.display = 'none';
+                document.getElementById('depositMemberNomineeSection').innerHTML = '';
+                alert('এই অ্যাকাউন্ট নাম্বার বা এনআইডিতে কোনো সদস্য পাওয়া যায়নি!');
+                return;
+            }
+
+            if (matched.status === 'Inactive') {
+                activeDepositMemberRecord = null;
+                document.getElementById('depositMemberNomineeSection').style.display = 'none';
+                document.getElementById('depositMemberNomineeSection').innerHTML = '';
+                alert('এই সদস্য ইনঅ্যাক্টিভ');
+                return;
+            }
+
+            activeDepositMemberRecord = matched;
+            const infoBox = document.getElementById('depositMemberNomineeSection');
+            infoBox.innerHTML = buildDepositMemberNomineeCardHtml(matched);
+            infoBox.style.display = 'block';
+        }
+
+        async function saveNewDepositRecord() {
+            if (isSavingNewDeposit) return;
+
+            if (!activeDepositMemberRecord) {
+                alert('প্রথমে একজন Active সদস্যের Acc Number বা NID দিয়ে সার্চ করুন!');
+                return;
+            }
+
+            if (activeDepositMemberRecord.status === 'Inactive') {
+                alert('এই সদস্য ইনঅ্যাক্টিভ');
+                return;
+            }
+
+            const depType = (document.getElementById('depTypeInput').value || '').trim();
+            const depTenure = (document.getElementById('depTenureSelect').value || '').trim();
+            const depInterest = (document.getElementById('depInterestInput').value || '').trim();
+            const depAmount = parseFloat(document.getElementById('depAmountInput').value || '0') || 0;
+
+            if (!depType || !depTenure || !depInterest) {
+                alert('অনুগ্রহ করে ডিপোজিটের ধরন, মেয়াদ এবং ইন্টারেস্ট পূরণ করুন!');
+                return;
+            }
+
+            isSavingNewDeposit = true;
+            const saveBtn = document.getElementById('saveNewDepositBtn');
+            const origText = saveBtn ? saveBtn.innerText : 'সেভ';
+            if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.innerText = 'সেভ হচ্ছে...';
+            }
+
+            try {
+                const depositAccNumber = await generateNextDepositAccNumber();
+                const userInfo = getActiveSomitiUserInfo();
+                const todayStr = new Date().toISOString().split('T')[0];
+                const mem = activeDepositMemberRecord.member || {};
+                const nom = activeDepositMemberRecord.nominee || {};
+                const memberAccNo = String(activeDepositMemberRecord.accNumber || activeDepositMemberRecord.id || '').trim();
+
+                const depositPayload = {
+                    depositAccNumber: depositAccNumber,
+                    accNumber: memberAccNo,
+                    nid: mem.nid || activeDepositMemberRecord.nid || '',
+                    memberName: mem.name || activeDepositMemberRecord.name || '',
+                    nomineeName: nom.name || activeDepositMemberRecord.nomineeName || '',
+                    userId: document.getElementById('depUserId').value.trim() || userInfo.userId,
+                    userName: document.getElementById('depUserName').value.trim() || userInfo.userName,
+                    branch: document.getElementById('depBranch').value.trim() || userInfo.branch,
+                    status: 'Active',
+                    date: document.getElementById('depDate').value.trim() || todayStr,
+                    depositType: depType,
+                    tenure: depTenure,
+                    interestRate: depInterest,
+                    amount: depAmount,
+                    member: mem,
+                    nominee: nom,
+                    createdAt: new Date().toISOString()
+                };
+
+                await window.setDoc(window.doc(window.db, "deposits", depositAccNumber), depositPayload);
+                await refreshSomitiDepositsCache(true);
+
+                alert(`নতুন ডিপোজিট সফলভাবে সেভ হয়েছে! ডিপোজিট নং: ${depositAccNumber}`);
+                await clearNewDepositModule();
+            } catch (e) {
+                console.error(e);
+                alert('ডিপোজিট সেভ করতে সমস্যা হয়েছে!');
+            } finally {
+                isSavingNewDeposit = false;
+                if (saveBtn) {
+                    saveBtn.disabled = false;
+                    saveBtn.innerText = origText;
+                }
+            }
+        }
+
+        async function clearNewDepositModule() {
+            activeDepositMemberRecord = null;
+            const searchInput = document.getElementById('depositMemberSearchInput');
+            const typeInput = document.getElementById('depTypeInput');
+            const tenureSelect = document.getElementById('depTenureSelect');
+            const interestInput = document.getElementById('depInterestInput');
+            const amountInput = document.getElementById('depAmountInput');
+            const infoBox = document.getElementById('depositMemberNomineeSection');
+
+            if (searchInput) searchInput.value = '';
+            if (typeInput) typeInput.value = '';
+            if (tenureSelect) tenureSelect.selectedIndex = 0;
+            if (interestInput) interestInput.value = '';
+            if (amountInput) amountInput.value = '';
+            if (infoBox) {
+                infoBox.innerHTML = '';
+                infoBox.style.display = 'none';
+            }
+
+            await populateDepositTopBarAutoFields();
         }
 
         // =========================================================================
