@@ -596,10 +596,12 @@
                 await renderMemberListUI(formArea);
            } else if (moduleKey === 'Member-4') {
                 await renderMemberProfileUI(formArea);
-            } else if (moduleKey === 'Member-5') {
+           } else if (moduleKey === 'Member-5') {
                 await renderMemberTransferUI(formArea);
             } else if (moduleKey === 'Deposit-1') {
                 await renderNewDepositUI(formArea);
+            } else if (moduleKey === 'Deposit-2') {
+                await renderDepositSearchUpdateUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -3831,6 +3833,373 @@
             }
 
             await populateDepositTopBarAutoFields();
+        }
+        // =========================================================================
+        // ডিপোজিট ব্যবস্থাপনা: সার্চ/আপডেট (Deposit-2)
+        // =========================================================================
+        let matchedDepositsList = [];
+        let activeEditingDepositRecord = null;
+        let isUpdatingDepositRecord = false;
+
+        function parseDepositInterestPercent(rateStr) {
+            const cleaned = String(rateStr || '').replace(/[^\d.]/g, '');
+            const val = parseFloat(cleaned);
+            return Number.isNaN(val) ? 0 : val;
+        }
+
+        function parseDepositTenureYears(tenureStr) {
+            const raw = String(tenureStr || '').trim();
+            if (!raw) return 0;
+            const wordIndex = BANGLA_YEAR_WORDS.findIndex(w => raw.includes(w));
+            if (wordIndex !== -1) return wordIndex + 1;
+            const digitMatch = raw.match(/\d+/);
+            if (digitMatch) return parseInt(digitMatch[0], 10) || 0;
+            return 0;
+        }
+
+        function calculateDepositInterestAmount(amountVal, rateStr, tenureStr) {
+            const principal = parseFloat(amountVal) || 0;
+            const rate = parseDepositInterestPercent(rateStr);
+            const years = parseDepositTenureYears(tenureStr);
+            if (principal <= 0 || rate <= 0) return 0;
+            const effectiveYears = years > 0 ? years : 1;
+            return (principal * rate * effectiveYears) / 100;
+        }
+
+        function formatBanglaMoney(num) {
+            const val = Number(num) || 0;
+            return val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' টাকা';
+        }
+
+        function recalculateDepositInterestPreview() {
+            const amountVal = document.getElementById('depUpdAmount')?.value || 0;
+            const rateVal = document.getElementById('depUpdInterest')?.value || '';
+            const tenureVal = document.getElementById('depUpdTenure')?.value || '';
+            const previewEl = document.getElementById('depUpdCalculatedInterest');
+            if (!previewEl) return;
+
+            const interestAmt = calculateDepositInterestAmount(amountVal, rateVal, tenureVal);
+            previewEl.value = formatBanglaMoney(interestAmt);
+        }
+
+        async function renderDepositSearchUpdateUI(container) {
+            matchedDepositsList = [];
+            activeEditingDepositRecord = null;
+            const yearOptionsHtml = buildFiftyYearOptionsHtml();
+
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">ডিপোজিট সার্চ ও আপডেট</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">NID, অ্যাকাউন্ট নাম্বার বা ডিপোজিট নাম্বার দিয়ে সার্চ করে পাসবই/ডিপোজিট আপডেট করুন</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">SEARCH & UPDATE</span>
+                    </div>
+
+                    <!-- সার্চ ও ক্লিয়ার বার -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="depSearchQueryInput" style="font-weight: bold; color: #1e3c72;">NID / অ্যাকাউন্ট নং / ডিপোজিট নং:</label>
+                        <input type="text" id="depSearchQueryInput" placeholder="NID, Acc Number বা Deposit Number লিখুন..." style="flex: 1; min-width: 230px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                        <button type="button" onclick="searchDepositRecordsForUpdate()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            সার্চ
+                        </button>
+                        <button type="button" onclick="clearDepositSearchUpdateModule()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            ক্লিয়ার
+                        </button>
+                    </div>
+
+                    <!-- অটোমেটিক ইউজার তথ্য (এডিট করা যাবে না) -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">ইউজার তথ্য (অপরিবর্তনযোগ্য)</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ইউজার আইডি:</label>
+                                <input type="text" id="depUpdUserId" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ইউজার নাম:</label>
+                                <input type="text" id="depUpdUserName" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ব্রাঞ্চ:</label>
+                                <input type="text" id="depUpdBranch" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- মিলে যাওয়া ডিপোজিট/পাসবই লিস্ট (ডিপোজিট নাম্বার সিরিয়ালের প্রথমে) -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 22px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+                            <h4 style="margin: 0; color: #1e3c72; font-size: 15px;">ডিপোজিট / পাসবই তালিকা (সিলেক্ট করে এডিট করুন)</h4>
+                            <span id="depMatchedCountBadge" style="background: #e0f2fe; color: #0369a1; padding: 4px 12px; border-radius: 16px; font-size: 12px; font-weight: bold;">পাওয়া গেছে: 0</span>
+                        </div>
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 1150px; border-collapse: collapse; font-size: 13px;">
+                                <thead>
+                                    <tr>
+                                        <th>ডিপোজিট নাম্বার (পাসবই)</th>
+                                        <th>অ্যাকাউন্ট নাম্বার</th>
+                                        <th>NID</th>
+                                        <th>সদস্যের নাম</th>
+                                        <th>ডিপোজিটের ধরন</th>
+                                        <th>মেয়াদ</th>
+                                        <th>ইন্টারেস্ট (%)</th>
+                                        <th>ডিপোজিটের পরিমাণ</th>
+                                        <th>ইন্টারেস্টের পরিমাণ</th>
+                                        <th>সিলেক্ট</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="depSearchResultTableBody">
+                                    <tr><td colspan="10" style="padding: 16px; text-align: center; color: #64748b;">NID, অ্যাকাউন্ট নাম্বার বা ডিপোজিট নাম্বার দিয়ে সার্চ করুন।</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- এডিট ফর্ম (ডিপোজিট নাম্বার সিরিয়ালের প্রথমে) -->
+                    <form id="depositEditForm" onsubmit="updateSelectedDepositRecord(event)" style="display: none; background: #ffffff; padding: 20px; border-radius: 12px; border: 2px solid #1e3c72; box-shadow: 0 6px 18px rgba(0,0,0,0.05);">
+                        <h4 style="margin: 0 0 16px; color: #1e3c72; border-bottom: 1px solid #e2e8f0; padding-bottom: 10px;">
+                            নির্বাচিত ডিপোজিট তথ্য এডিট
+                        </h4>
+
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ডিপোজিট নাম্বার (পাসবই):</label>
+                                <input type="text" id="depUpdDepositNo" readonly style="width:100%; padding:10px 12px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
+                            </div>
+
+                            <div>
+                                <label for="depUpdType" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ডিপোজিটের ধরন:</label>
+                                <input type="text" id="depUpdType" list="depositTypeDatalist" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+
+                            <div>
+                                <label for="depUpdTenure" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ (১ থেকে ৫০ বছর):</label>
+                                <select id="depUpdTenure" onchange="recalculateDepositInterestPreview()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                    <option value="">মেয়াদ নির্বাচন করুন...</option>
+                                    ${yearOptionsHtml}
+                                </select>
+                            </div>
+
+                            <div>
+                                <label for="depUpdInterest" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ইন্টারেস্ট (%):</label>
+                                <input type="text" id="depUpdInterest" oninput="recalculateDepositInterestPreview()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+
+                            <div>
+                                <label for="depUpdAmount" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ডিপোজিটের পরিমাণ (টাকা):</label>
+                                <input type="number" id="depUpdAmount" min="0" step="any" oninput="recalculateDepositInterestPreview()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#0f766e;">ইন্টারেস্টের পরিমাণ:</label>
+                                <input type="text" id="depUpdCalculatedInterest" readonly style="width:100%; padding:10px 12px; border:1px solid #5eead4; border-radius:8px; box-sizing:border-box; background:#f0fdfa; color:#0f766e; font-weight:bold;">
+                            </div>
+                        </div>
+
+                        <div style="display: flex; justify-content: flex-end; gap: 12px;">
+                            <button type="submit" id="depUpdateSaveBtn" style="padding: 12px 28px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                                আপডেট
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            `;
+
+            const userInfo = getActiveSomitiUserInfo();
+            document.getElementById('depUpdUserId').value = userInfo.userId;
+            document.getElementById('depUpdUserName').value = userInfo.userName;
+            document.getElementById('depUpdBranch').value = userInfo.branch;
+
+            await refreshSomitiDepositsCache(true);
+        }
+
+        function renderDepositSearchListTable(records) {
+            const tbody = document.getElementById('depSearchResultTableBody');
+            const badge = document.getElementById('depMatchedCountBadge');
+            if (badge) badge.innerText = `পাওয়া গেছে: ${records ? records.length : 0}`;
+            if (!tbody) return;
+
+            tbody.innerHTML = '';
+            if (!records || records.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="10" style="padding: 16px; text-align: center; color: #64748b;">কোনো ডিপোজিট রেকর্ড পাওয়া যায়নি</td></tr>`;
+                return;
+            }
+
+            records.forEach(item => {
+                const depNo = String(item.depositAccNumber || item.id || '').trim();
+                const mem = item.member || {};
+                const interestAmt = calculateDepositInterestAmount(item.amount, item.interestRate, item.tenure);
+                const isSelected = activeEditingDepositRecord &&
+                    String(activeEditingDepositRecord.depositAccNumber || activeEditingDepositRecord.id || '').trim() === depNo;
+
+                tbody.innerHTML += `
+                    <tr style="${isSelected ? 'background-color: #fff8db;' : ''}">
+                        <td style="font-weight: bold; color: #1e3c72;">${depNo || '-'}</td>
+                        <td style="font-weight: bold;">${item.accNumber || '-'}</td>
+                        <td>${mem.nid || item.nid || '-'}</td>
+                        <td style="font-weight: bold;">${mem.name || item.memberName || '-'}</td>
+                        <td>${item.depositType || '-'}</td>
+                        <td>${item.tenure || '-'}</td>
+                        <td>${item.interestRate || '-'}</td>
+                        <td style="font-weight: bold;">${formatBanglaMoney(item.amount)}</td>
+                        <td style="font-weight: bold; color: #0f766e;">${formatBanglaMoney(interestAmt)}</td>
+                        <td>
+                            <button type="button" onclick="selectDepositRecordForEdit('${depNo}')" style="padding: 6px 14px; background: #1e3c72; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold;">
+                                এডিট
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            });
+        }
+
+        async function searchDepositRecordsForUpdate() {
+            const query = (document.getElementById('depSearchQueryInput').value || '').trim();
+            if (!query) {
+                alert('অনুগ্রহ করে NID, অ্যাকাউন্ট নাম্বার অথবা ডিপোজিট নাম্বার লিখুন!');
+                return;
+            }
+
+            const allDeposits = await refreshSomitiDepositsCache(true);
+            const matched = allDeposits.filter(d => {
+                const depNo = String(d.depositAccNumber || d.id || '').trim();
+                const accNo = String(d.accNumber || '').trim();
+                const nid = String(d.nid || (d.member && d.member.nid) || '').trim();
+                return depNo === query || accNo === query || nid === query;
+            });
+
+            if (matched.length === 0) {
+                matchedDepositsList = [];
+                activeEditingDepositRecord = null;
+                document.getElementById('depositEditForm').style.display = 'none';
+                renderDepositSearchListTable([]);
+                alert('এই NID, অ্যাকাউন্ট নাম্বার বা ডিপোজিট নাম্বারে কোনো ডিপোজিট পাওয়া যায়নি!');
+                return;
+            }
+
+            matchedDepositsList = matched.sort((a, b) => {
+                const numA = parseInt(String(a.depositAccNumber || a.id || '0').replace(/\D/g, ''), 10) || 0;
+                const numB = parseInt(String(b.depositAccNumber || b.id || '0').replace(/\D/g, ''), 10) || 0;
+                return numA - numB;
+            });
+
+            selectDepositRecordForEdit(String(matchedDepositsList[0].depositAccNumber || matchedDepositsList[0].id || '').trim());
+        }
+
+        function selectDepositRecordForEdit(depNo) {
+            const target = matchedDepositsList.find(
+                d => String(d.depositAccNumber || d.id || '').trim() === String(depNo).trim()
+            );
+            if (!target) return;
+
+            activeEditingDepositRecord = target;
+
+            document.getElementById('depUpdUserId').value = target.userId || '';
+            document.getElementById('depUpdUserName').value = target.userName || '';
+            document.getElementById('depUpdBranch').value = target.branch || '';
+
+            document.getElementById('depUpdDepositNo').value = target.depositAccNumber || target.id || '';
+            document.getElementById('depUpdType').value = target.depositType || '';
+            document.getElementById('depUpdTenure').value = target.tenure || '';
+            document.getElementById('depUpdInterest').value = target.interestRate || '';
+            document.getElementById('depUpdAmount').value = target.amount ?? 0;
+
+            recalculateDepositInterestPreview();
+            document.getElementById('depositEditForm').style.display = 'block';
+            renderDepositSearchListTable(matchedDepositsList);
+        }
+
+        async function updateSelectedDepositRecord(event) {
+            if (event) event.preventDefault();
+            if (isUpdatingDepositRecord) return;
+
+            if (!activeEditingDepositRecord) {
+                alert('প্রথমে সার্চ করে একটি ডিপোজিট নির্বাচন করুন!');
+                return;
+            }
+
+            const depNo = String(activeEditingDepositRecord.depositAccNumber || activeEditingDepositRecord.id || '').trim();
+            const depType = (document.getElementById('depUpdType').value || '').trim();
+            const tenure = (document.getElementById('depUpdTenure').value || '').trim();
+            const interestRate = (document.getElementById('depUpdInterest').value || '').trim();
+            const amount = parseFloat(document.getElementById('depUpdAmount').value || '0') || 0;
+
+            if (!depNo || !depType || !tenure || !interestRate) {
+                alert('অনুগ্রহ করে ডিপোজিটের ধরন, মেয়াদ এবং ইন্টারেস্ট পূরণ করুন!');
+                return;
+            }
+
+            isUpdatingDepositRecord = true;
+            const btn = document.getElementById('depUpdateSaveBtn');
+            const origText = btn ? btn.innerText : 'আপডেট';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerText = 'আপডেট হচ্ছে...';
+            }
+
+            try {
+                const interestAmount = calculateDepositInterestAmount(amount, interestRate, tenure);
+                const updatedPayload = {
+                    ...activeEditingDepositRecord,
+                    depositAccNumber: depNo,
+                    depositType: depType,
+                    tenure: tenure,
+                    interestRate: interestRate,
+                    amount: amount,
+                    interestAmount: interestAmount,
+                    updatedAt: new Date().toISOString()
+                };
+                delete updatedPayload.id;
+
+                await window.setDoc(
+                    window.doc(window.db, "deposits", depNo),
+                    updatedPayload,
+                    { merge: true }
+                );
+
+                await refreshSomitiDepositsCache(true);
+                matchedDepositsList = matchedDepositsList.map(item =>
+                    String(item.depositAccNumber || item.id || '').trim() === depNo
+                        ? { id: depNo, ...updatedPayload }
+                        : item
+                );
+                activeEditingDepositRecord = { id: depNo, ...updatedPayload };
+
+                recalculateDepositInterestPreview();
+                renderDepositSearchListTable(matchedDepositsList);
+                alert(`ডিপোজিট নাম্বার ${depNo} সফলভাবে আপডেট হয়েছে!`);
+            } catch (e) {
+                console.error(e);
+                alert('ডিপোজিট আপডেট করতে সমস্যা হয়েছে!');
+            } finally {
+                isUpdatingDepositRecord = false;
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = origText;
+                }
+            }
+        }
+
+        function clearDepositSearchUpdateModule() {
+            matchedDepositsList = [];
+            activeEditingDepositRecord = null;
+
+            const searchEl = document.getElementById('depSearchQueryInput');
+            const formEl = document.getElementById('depositEditForm');
+            if (searchEl) searchEl.value = '';
+            if (formEl) {
+                formEl.reset();
+                formEl.style.display = 'none';
+            }
+
+            const userInfo = getActiveSomitiUserInfo();
+            document.getElementById('depUpdUserId').value = userInfo.userId;
+            document.getElementById('depUpdUserName').value = userInfo.userName;
+            document.getElementById('depUpdBranch').value = userInfo.branch;
+
+            renderDepositSearchListTable([]);
         }
 
         // =========================================================================
