@@ -602,6 +602,8 @@
                 await renderNewDepositUI(formArea);
             } else if (moduleKey === 'Deposit-2') {
                 await renderDepositSearchUpdateUI(formArea);
+            } else if (moduleKey === 'Deposit-3') {
+                await renderDepositTransactionUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -4218,6 +4220,653 @@
             document.getElementById('depUpdBranch').value = userInfo.branch;
 
             renderDepositSearchListTable([]);
+        }
+        // =========================================================================
+        // ডিপোজিট ব্যবস্থাপনা: ডিপোজিটর ট্রানজেকশন (Deposit-3)
+        // =========================================================================
+        let depTxMatchedPassbooks = [];
+        let activeDepTxPassbook = null;
+        let activeDepTxHistoryList = [];
+        let isSavingDepositTransaction = false;
+
+        function generateDepositTransactionNumber() {
+            const now = new Date();
+            const yyyy = now.getFullYear();
+            const mm = String(now.getMonth() + 1).padStart(2, '0');
+            const dd = String(now.getDate()).padStart(2, '0');
+            const rand = Math.floor(10000 + Math.random() * 90000);
+            return `TXN-${yyyy}${mm}${dd}-${rand}`;
+        }
+
+        function addMonthsToIsoDate(isoDateStr, monthsToAdd) {
+            if (!isoDateStr) return '';
+            const parts = String(isoDateStr).split('-');
+            if (parts.length !== 3) return isoDateStr;
+            const year = parseInt(parts[0], 10);
+            const month = parseInt(parts[1], 10) - 1;
+            const day = parseInt(parts[2], 10);
+            const dt = new Date(year, month, day);
+            if (Number.isNaN(dt.getTime())) return isoDateStr;
+
+            const targetMonth = dt.getMonth() + monthsToAdd;
+            const result = new Date(dt.getFullYear(), targetMonth, 1);
+            const lastDayOfTargetMonth = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate();
+            result.setDate(Math.min(day, lastDayOfTargetMonth));
+
+            const rY = result.getFullYear();
+            const rM = String(result.getMonth() + 1).padStart(2, '0');
+            const rD = String(result.getDate()).padStart(2, '0');
+            return `${rY}-${rM}-${rD}`;
+        }
+
+        function computeDepositProfitScheduleAndAccrued(depositRecord, allTxForPassbook) {
+            const principal = parseFloat(depositRecord.amount) || 0;
+            const ratePercent = parseDepositInterestPercent(depositRecord.interestRate);
+            const tenureStr = String(depositRecord.tenure || '').trim();
+            const depTypeStr = String(depositRecord.depositType || '').trim();
+            const depositDateStr = String(depositRecord.date || '').trim();
+
+            // ১. পরবর্তী মুনাফা প্রদানের তারিখ নির্ধারণ
+            let cycleMonths = 1;
+            if (depTypeStr.includes('মাসিক') || tenureStr === 'এক মাস') {
+                cycleMonths = 1;
+            } else if (tenureStr === 'ছয় মাস' || tenureStr === '৬ মাস') {
+                cycleMonths = 6;
+            } else if (depTypeStr.includes('বাৎসরিক')) {
+                cycleMonths = 12;
+            } else {
+                const yrs = parseDepositTenureYears(tenureStr);
+                cycleMonths = yrs > 0 ? Math.round(yrs * 12) : 1;
+            }
+
+            let nextProfitDate = addMonthsToIsoDate(depositDateStr, cycleMonths);
+            const todayIso = new Date().toISOString().split('T')[0];
+
+            if (depositDateStr && cycleMonths > 0) {
+                let candidateDate = addMonthsToIsoDate(depositDateStr, cycleMonths);
+                let guard = 0;
+                while (candidateDate < todayIso && guard < 600) {
+                    guard++;
+                    candidateDate = addMonthsToIsoDate(depositDateStr, cycleMonths * (guard + 1));
+                }
+                nextProfitDate = candidateDate;
+            }
+
+            // ২. জমার তারিখ থেকে আজকের তারিখ পর্যন্ত রানিং মুনাফা হিসাব
+            let elapsedDays = 0;
+            if (depositDateStr) {
+                const startMs = new Date(depositDateStr + 'T00:00:00').getTime();
+                const nowMs = new Date(todayIso + 'T00:00:00').getTime();
+                if (!Number.isNaN(startMs) && !Number.isNaN(nowMs) && nowMs > startMs) {
+                    elapsedDays = Math.floor((nowMs - startMs) / (1000 * 60 * 60 * 24));
+                }
+            }
+
+            // বাৎসরিক সুদের হার অনুযায়ী জমার দিন থেকে রানিং তারিখ পর্যন্ত অর্জিত মুনাফা
+            const grossRunningProfit = (principal > 0 && ratePercent > 0 && elapsedDays > 0)
+                ? (principal * ratePercent * (elapsedDays / 365)) / 100
+                : 0;
+
+            // ইতিপূর্বে উত্তোলিত মুনাফা বাদ দিয়ে নিট উত্তোলনযোগ্য মুনাফা
+            const alreadyWithdrawnProfit = (allTxForPassbook || [])
+                .filter(tx => tx.withdrawType === 'মুনাফা')
+                .reduce((sum, tx) => sum + (parseFloat(tx.withdrawAmount) || 0), 0);
+
+            const availableRunningProfit = Math.max(0, grossRunningProfit - alreadyWithdrawnProfit);
+
+            return {
+                nextProfitDate: nextProfitDate || '-',
+                elapsedDays,
+                grossRunningProfit,
+                alreadyWithdrawnProfit,
+                availableRunningProfit
+            };
+        }
+
+        async function renderDepositTransactionUI(container) {
+            depTxMatchedPassbooks = [];
+            activeDepTxPassbook = null;
+            activeDepTxHistoryList = [];
+
+            const userInfo = getActiveSomitiUserInfo();
+            const todayStr = new Date().toISOString().split('T')[0];
+            const initialTxnNo = generateDepositTransactionNumber();
+
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <!-- হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">ডিপোজিটর ট্রানজেকশন (মূলধন ও মুনাফা উত্তোলন)</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">অ্যাকাউন্ট নাম্বার, NID বা ডিপোজিট নাম্বার দিয়ে সার্চ করে পাসবুক সিলেক্ট করুন ও উত্তোলন সম্পন্ন করুন</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">DEPOSIT TRANSACTION</span>
+                    </div>
+
+                    <!-- উপরে মুনাফা/উত্তোলন প্রদানকারী অফিসারের অটোমেটিক তথ্য -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 18px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin: 0 0 12px; color: #1e3c72; font-size: 15px;">প্রদানকারী ইউজার ও ট্রানজেকশন তথ্য (অটোমেটিক)</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">প্রদানকারী User ID:</label>
+                                <input type="text" id="depTxIssuerId" value="${userInfo.userId}" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold; color:#1e3c72;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">প্রদানকারী User Name:</label>
+                                <input type="text" id="depTxIssuerName" value="${userInfo.userName}" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold; color:#1e3c72;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ব্রাঞ্চ:</label>
+                                <input type="text" id="depTxIssuerBranch" value="${userInfo.branch}" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">উত্তোলনের তারিখ (রানিং):</label>
+                                <input type="date" id="depTxRunDate" value="${todayStr}" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ট্রানজেকশন নাম্বার:</label>
+                                <input type="text" id="depTxNumber" value="${initialTxnNo}" readonly style="width:100%; padding:10px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- সার্চ বার -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="depTxSearchInput" style="font-weight: bold; color: #1e3c72;">Acc Number / NID / Deposit Number:</label>
+                        <input type="text" id="depTxSearchInput" placeholder="অ্যাকাউন্ট নাম্বার, NID বা ডিপোজিট নাম্বার লিখুন..." style="flex: 1; min-width: 230px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                        <button type="button" onclick="searchDepositorForTransaction()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            সার্চ
+                        </button>
+                        <button type="button" onclick="clearDepositTransactionUI()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            ক্লিয়ার
+                        </button>
+                    </div>
+
+                    <!-- ডিপোজিটরের সকল ডিপোজিট বই / পাসবুক লিস্ট -->
+                    <div id="depTxPassbooksWrapper" style="display: none; background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+                            <h4 style="margin: 0; color: #1e3c72; font-size: 16px;">ডিপোজিটরের সকল ডিপোজিট বই / পাসবুক তালিকা (যেকোনো একটি সিলেক্ট করুন)</h4>
+                            <span id="depTxPassbookCountBadge" style="background: #e0f2fe; color: #0369a1; padding: 4px 12px; border-radius: 16px; font-size: 12px; font-weight: bold;">মোট বই: 0</span>
+                        </div>
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 1180px; border-collapse: collapse; font-size: 13px;">
+                                <thead>
+                                    <tr>
+                                        <th>ডিপোজিট নং (বই)</th>
+                                        <th>সদস্য Acc No</th>
+                                        <th>ডিপোজিটের ধরন</th>
+                                        <th>জমার তারিখ</th>
+                                        <th>মেয়াদ</th>
+                                        <th>পরবর্তী মুনাফার তারিখ</th>
+                                        <th>ইন্টারেস্ট (%)</th>
+                                        <th>বর্তমান মূলধন</th>
+                                        <th>রানিং নিট মুনাফা</th>
+                                        <th>স্ট্যাটাস</th>
+                                        <th>সিলেক্ট</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="depTxPassbookTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- ডিপোজিটরের সম্পূর্ণ তথ্য (অটোমেটিক) -->
+                    <div id="depTxDepositorFullInfoBox" style="display: none; margin-bottom: 20px;"></div>
+
+                    <!-- মূলধন ও মুনাফা উত্তোলন ফর্ম -->
+                    <form id="depTxWithdrawForm" onsubmit="saveDepositTransaction(event)" style="display: none; background: #ffffff; padding: 22px; border-radius: 12px; border: 2px solid #1e3c72; margin-bottom: 22px; box-shadow: 0 6px 18px rgba(0,0,0,0.06);">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; margin-bottom: 16px;">
+                            <h4 style="margin: 0; color: #1e3c72; font-size: 17px;">উত্তোলন এন্ট্রি ফর্ম (নির্বাচিত বই: <span id="depTxSelectedBookLabel" style="color: #0f766e;">-</span>)</h4>
+                            <span id="depTxSelectedBookStatusBadge" style="background: #dcfce7; color: #15803d; padding: 4px 12px; border-radius: 16px; font-weight: bold; font-size: 12px;">Active</span>
+                        </div>
+
+                        <!-- মেয়াদ, মুনাফার তারিখ ও রানিং মুনাফা বক্স -->
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr)); gap: 14px; margin-bottom: 16px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ডিপোজিট জমার তারিখ:</label>
+                                <input type="text" id="depTxDepositDateDisplay" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#f1f5f9; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">নির্বাচিত সময় / মেয়াদ:</label>
+                                <input type="text" id="depTxTenureDisplay" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#f1f5f9; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#b45309;">পরবর্তী মুনাফা পাওয়ার তারিখ:</label>
+                                <input type="text" id="depTxNextProfitDateDisplay" readonly style="width:100%; padding:10px; border:1px solid #fcd34d; border-radius:8px; box-sizing:border-box; background:#fffbeb; color:#b45309; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">বর্তমান মূলধন ব্যালেন্স:</label>
+                                <input type="text" id="depTxCurrentPrincipalDisplay" readonly style="width:100%; padding:10px; border:1px solid #93c5fd; border-radius:8px; box-sizing:border-box; background:#eff6ff; color:#1e3c72; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#0f766e;">রানিং মুনাফা (জমা থেকে আজ পর্যন্ত):</label>
+                                <input type="text" id="depTxRunningProfitDisplay" readonly style="width:100%; padding:10px; border:1px solid #5eead4; border-radius:8px; box-sizing:border-box; background:#f0fdfa; color:#0f766e; font-weight:bold;">
+                            </div>
+                        </div>
+
+                        <!-- উত্তোলনের ধরন ড্রপডাউন, টাকার পরিমাণ ও মন্তব্য -->
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 20px;">
+                            <div>
+                                <label for="depTxWithdrawTypeSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">উত্তোলনের ধরন নির্বাচন করুন:</label>
+                                <select id="depTxWithdrawTypeSelect" onchange="onDepositWithdrawTypeChange()" required style="width:100%; padding:11px 12px; border:1.5px solid #1e3c72; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold; font-size:14px;">
+                                    <option value="মুনাফা">মুনাফা উত্তোলন</option>
+                                    <option value="মূলধন">মূলধন উত্তোলন</option>
+                                </select>
+                            </div>
+
+                            <div>
+                                <label for="depTxWithdrawAmountInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">উত্তোলনের পরিমাণ (টাকা):</label>
+                                <input type="number" id="depTxWithdrawAmountInput" min="1" step="any" required placeholder="টাকার পরিমাণ লিখুন..." style="width:100%; padding:11px 12px; border:1.5px solid #1e3c72; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold; font-size:15px;">
+                            </div>
+
+                            <div>
+                                <label for="depTxRemarksInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মন্তব্য / নোট (ঐচ্ছিক):</label>
+                                <input type="text" id="depTxRemarksInput" placeholder="যেমন: নগদ মুনাফা প্রদান..." style="width:100%; padding:11px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                            </div>
+                        </div>
+
+                        <!-- সেভ ও ক্লিয়ার বাটন -->
+                        <div style="display: flex; justify-content: flex-end; gap: 12px; flex-wrap: wrap;">
+                            <button type="button" onclick="clearDepositTransactionUI()" style="padding: 12px 24px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                                ক্লিয়ার
+                            </button>
+                            <button type="submit" id="depTxSaveBtn" style="padding: 12px 32px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 16px;">
+                                সেভ
+                            </button>
+                        </div>
+                    </form>
+
+                    <!-- নির্বাচিত ডিপোজিট বইয়ের পূর্ববর্তী উত্তোলন হিস্টরি -->
+                    <div id="depTxRecentHistoryWrapper" style="display: none; background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1;">
+                        <h4 style="margin: 0 0 12px; color: #1e3c72; font-size: 15px;">এই ডিপোজিট বইয়ের পূর্ববর্তী উত্তোলন ট্রানজেকশনসমূহ</h4>
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 980px; border-collapse: collapse; font-size: 13px;">
+                                <thead>
+                                    <tr>
+                                        <th>ট্রানজেকশন নং</th>
+                                        <th>তারিখ</th>
+                                        <th>ডিপোজিট নং</th>
+                                        <th>উত্তোলনের ধরন</th>
+                                        <th>উত্তোলিত টাকা</th>
+                                        <th>প্রদানকারী User ID</th>
+                                        <th>প্রদানকারী নাম</th>
+                                        <th>মন্তব্য</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="depTxRecentHistoryBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            await refreshSomitiMembersCache(true);
+            await refreshSomitiDepositsCache(true);
+        }
+
+        async function fetchTransactionsForDepositNo(depositAccNo) {
+            const target = String(depositAccNo || '').trim();
+            if (!target) return [];
+            try {
+                const snap = await window.getDocs(window.collection(window.db, "deposit_transactions"));
+                const list = [];
+                snap.forEach(d => {
+                    const data = d.data() || {};
+                    if (String(data.depositAccNumber || '').trim() === target) {
+                        list.push({ id: d.id, ...data });
+                    }
+                });
+                return list.sort((a, b) => String(b.createdAt || b.date || '').localeCompare(String(a.createdAt || a.date || '')));
+            } catch (e) {
+                console.error(e);
+                return [];
+            }
+        }
+
+        async function searchDepositorForTransaction() {
+            const query = (document.getElementById('depTxSearchInput').value || '').trim();
+            if (!query) {
+                alert('অনুগ্রহ করে অ্যাকাউন্ট নাম্বার, NID অথবা ডিপোজিট নাম্বার লিখুন!');
+                return;
+            }
+
+            const [allDeposits, allMembers] = await Promise.all([
+                refreshSomitiDepositsCache(true),
+                refreshSomitiMembersCache(true)
+            ]);
+
+            // প্রথমে ডিপোজিট নাম্বার, অ্যাকাউন্ট নাম্বার বা NID দিয়ে খুঁজুন
+            let directMatches = allDeposits.filter(d => {
+                const depNo = String(d.depositAccNumber || d.id || '').trim();
+                const accNo = String(d.accNumber || '').trim();
+                const nid = String(d.nid || (d.member && d.member.nid) || '').trim();
+                return depNo === query || accNo === query || nid === query;
+            });
+
+            if (directMatches.length === 0) {
+                alert('এই অ্যাকাউন্ট নাম্বার, NID বা ডিপোজিট নাম্বারে কোনো ডিপোজিট পাওয়া যায়নি!');
+                return;
+            }
+
+            // ওই ডিপোজিটরের সকল ডিপোজিট পাসবুক একসাথে নিয়ে আসা (যদি সে ডিপোজিট নাম্বার দিয়ে সার্চ করে তবুও তার সব বই দেখাবে)
+            const ownerAccNo = String(directMatches[0].accNumber || '').trim();
+            const ownerNid = String(directMatches[0].nid || (directMatches[0].member && directMatches[0].member.nid) || '').trim();
+
+            const allOwnerPassbooks = allDeposits.filter(d => {
+                const dAcc = String(d.accNumber || '').trim();
+                const dNid = String(d.nid || (d.member && d.member.nid) || '').trim();
+                return (ownerAccNo && dAcc === ownerAccNo) || (ownerNid && dNid === ownerNid);
+            }).sort((a, b) => {
+                const numA = parseInt(String(a.depositAccNumber || a.id || '0').replace(/\D/g, ''), 10) || 0;
+                const numB = parseInt(String(b.depositAccNumber || b.id || '0').replace(/\D/g, ''), 10) || 0;
+                return numA - numB;
+            });
+
+            depTxMatchedPassbooks = allOwnerPassbooks;
+
+            // সদস্যের পূর্ণ প্রোফাইল তথ্য লোড করা
+            const matchedMember = allMembers.find(m => {
+                const mAcc = String(m.accNumber || m.id || '').trim();
+                const mNid = String(m.nid || (m.member && m.member.nid) || '').trim();
+                return (ownerAccNo && mAcc === ownerAccNo) || (ownerNid && mNid === ownerNid);
+            });
+
+            const profileRecord = matchedMember || {
+                accNumber: directMatches[0].accNumber,
+                nid: directMatches[0].nid,
+                name: directMatches[0].memberName,
+                nomineeName: directMatches[0].nomineeName,
+                status: directMatches[0].status || 'Active',
+                member: directMatches[0].member || {},
+                nominee: directMatches[0].nominee || {}
+            };
+
+            const infoBox = document.getElementById('depTxDepositorFullInfoBox');
+            infoBox.innerHTML = buildDepositMemberNomineeCardHtml(profileRecord);
+            infoBox.style.display = 'block';
+
+            // যদি সরাসরি কোনো নির্দিষ্ট ডিপোজিট নাম্বার দিয়ে সার্চ করে থাকে তবে সেটি অটো সিলেক্ট হবে, নাহলে প্রথম পাসবুকটি সিলেক্ট হবে
+            const exactDepositMatch = allOwnerPassbooks.find(
+                d => String(d.depositAccNumber || d.id || '').trim() === query
+            );
+            const initialSelectDepNo = String(
+                (exactDepositMatch || allOwnerPassbooks[0]).depositAccNumber ||
+                (exactDepositMatch || allOwnerPassbooks[0]).id || ''
+            ).trim();
+
+            await selectDepositPassbookForTransaction(initialSelectDepNo);
+        }
+
+        async function renderDepTxPassbookTable() {
+            const tbody = document.getElementById('depTxPassbookTableBody');
+            const badge = document.getElementById('depTxPassbookCountBadge');
+            const wrapper = document.getElementById('depTxPassbooksWrapper');
+
+            if (wrapper) wrapper.style.display = 'block';
+            if (badge) badge.innerText = `মোট বই: ${depTxMatchedPassbooks.length}`;
+            if (!tbody) return;
+
+            tbody.innerHTML = '';
+
+            for (const book of depTxMatchedPassbooks) {
+                const depNo = String(book.depositAccNumber || book.id || '').trim();
+                const txList = await fetchTransactionsForDepositNo(depNo);
+                const profitInfo = computeDepositProfitScheduleAndAccrued(book, txList);
+                const isSelected = activeDepTxPassbook &&
+                    String(activeDepTxPassbook.depositAccNumber || activeDepTxPassbook.id || '').trim() === depNo;
+
+                tbody.innerHTML += `
+                    <tr style="${isSelected ? 'background-color: #fff8db;' : ''}">
+                        <td style="font-weight: bold; color: #1e3c72;">${depNo}</td>
+                        <td style="font-weight: bold;">${book.accNumber || '-'}</td>
+                        <td>${book.depositType || '-'}</td>
+                        <td>${book.date || '-'}</td>
+                        <td>${book.tenure || '-'}</td>
+                        <td style="font-weight: bold; color: #b45309;">${profitInfo.nextProfitDate}</td>
+                        <td>${book.interestRate || '-'}</td>
+                        <td style="font-weight: bold; color: #1e3c72;">${formatBanglaMoney(book.amount)}</td>
+                        <td style="font-weight: bold; color: #0f766e;">${formatBanglaMoney(profitInfo.availableRunningProfit)}</td>
+                        <td><span style="background: ${book.status === 'Closed' ? '#fee2e2' : '#dcfce7'}; color: ${book.status === 'Closed' ? '#b91c1c' : '#15803d'}; padding: 3px 10px; border-radius: 12px; font-weight: bold; font-size: 12px;">${book.status || 'Active'}</span></td>
+                        <td>
+                            <button type="button" onclick="selectDepositPassbookForTransaction('${depNo}')" style="padding: 6px 14px; background: ${isSelected ? '#28a745' : '#1e3c72'}; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold;">
+                                ${isSelected ? 'সিলেক্টেড' : 'সিলেক্ট'}
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            }
+        }
+
+        async function selectDepositPassbookForTransaction(depNo) {
+            const target = depTxMatchedPassbooks.find(
+                b => String(b.depositAccNumber || b.id || '').trim() === String(depNo).trim()
+            );
+            if (!target) return;
+
+            activeDepTxPassbook = target;
+            activeDepTxHistoryList = await fetchTransactionsForDepositNo(depNo);
+            const profitInfo = computeDepositProfitScheduleAndAccrued(target, activeDepTxHistoryList);
+
+            document.getElementById('depTxNumber').value = generateDepositTransactionNumber();
+            document.getElementById('depTxSelectedBookLabel').innerText = depNo;
+            document.getElementById('depTxSelectedBookStatusBadge').innerText = target.status || 'Active';
+            document.getElementById('depTxDepositDateDisplay').value = target.date || '-';
+            document.getElementById('depTxTenureDisplay').value = `${target.tenure || '-'} (${target.depositType || '-'})`;
+            document.getElementById('depTxNextProfitDateDisplay').value = profitInfo.nextProfitDate;
+            document.getElementById('depTxCurrentPrincipalDisplay').value = formatBanglaMoney(target.amount);
+            document.getElementById('depTxRunningProfitDisplay').value = formatBanglaMoney(profitInfo.availableRunningProfit);
+
+            document.getElementById('depTxWithdrawTypeSelect').value = 'মুনাফা';
+            document.getElementById('depTxWithdrawAmountInput').value = profitInfo.availableRunningProfit > 0
+                ? profitInfo.availableRunningProfit.toFixed(2)
+                : '';
+            document.getElementById('depTxRemarksInput').value = '';
+
+            document.getElementById('depTxWithdrawForm').style.display = 'block';
+            await renderDepTxPassbookTable();
+            renderDepTxHistoryTable(activeDepTxHistoryList);
+        }
+
+        function onDepositWithdrawTypeChange() {
+            if (!activeDepTxPassbook) return;
+            const typeVal = document.getElementById('depTxWithdrawTypeSelect').value;
+            const amountInput = document.getElementById('depTxWithdrawAmountInput');
+            if (!amountInput) return;
+
+            if (typeVal === 'মুনাফা') {
+                const profitInfo = computeDepositProfitScheduleAndAccrued(activeDepTxPassbook, activeDepTxHistoryList);
+                amountInput.value = profitInfo.availableRunningProfit > 0 ? profitInfo.availableRunningProfit.toFixed(2) : '';
+            } else {
+                const principal = parseFloat(activeDepTxPassbook.amount) || 0;
+                amountInput.value = principal > 0 ? principal.toFixed(2) : '';
+            }
+        }
+
+        function renderDepTxHistoryTable(txList) {
+            const wrapper = document.getElementById('depTxRecentHistoryWrapper');
+            const tbody = document.getElementById('depTxRecentHistoryBody');
+            if (wrapper) wrapper.style.display = 'block';
+            if (!tbody) return;
+
+            tbody.innerHTML = '';
+            if (!txList || txList.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="8" style="padding: 14px; text-align: center; color: #64748b;">এই ডিপোজিট বইয়ে এখনো কোনো উত্তোলন ট্রানজেকশন হয়নি।</td></tr>`;
+                return;
+            }
+
+            txList.forEach(tx => {
+                tbody.innerHTML += `
+                    <tr>
+                        <td style="font-weight: bold; color: #1e3c72;">${tx.transactionNumber || tx.id || '-'}</td>
+                        <td>${tx.date || '-'}</td>
+                        <td style="font-weight: bold;">${tx.depositAccNumber || '-'}</td>
+                        <td><span style="background: ${tx.withdrawType === 'মূলধন' ? '#fef3c7' : '#dcfce7'}; color: ${tx.withdrawType === 'মূলধন' ? '#b45309' : '#15803d'}; padding: 3px 10px; border-radius: 12px; font-weight: bold; font-size: 12px;">${tx.withdrawType || '-'} উত্তোলন</span></td>
+                        <td style="font-weight: bold;">${formatBanglaMoney(tx.withdrawAmount)}</td>
+                        <td style="font-weight: bold;">${tx.issuedByUserId || '-'}</td>
+                        <td>${tx.issuedByUserName || '-'}</td>
+                        <td>${tx.remarks || '-'}</td>
+                    </tr>
+                `;
+            });
+        }
+
+        async function saveDepositTransaction(event) {
+            if (event) event.preventDefault();
+            if (isSavingDepositTransaction) return;
+
+            if (!activeDepTxPassbook) {
+                alert('প্রথমে সার্চ করে একটি ডিপোজিট পাসবুক সিলেক্ট করুন!');
+                return;
+            }
+
+            const withdrawType = document.getElementById('depTxWithdrawTypeSelect').value;
+            const withdrawAmount = parseFloat(document.getElementById('depTxWithdrawAmountInput').value || '0') || 0;
+            const remarks = (document.getElementById('depTxRemarksInput').value || '').trim();
+
+            if (withdrawAmount <= 0) {
+                alert('অনুগ্রহ করে সঠিক উত্তোলনের পরিমাণ লিখুন!');
+                return;
+            }
+
+            const currentPrincipal = parseFloat(activeDepTxPassbook.amount) || 0;
+            const profitInfo = computeDepositProfitScheduleAndAccrued(activeDepTxPassbook, activeDepTxHistoryList);
+
+            if (withdrawType === 'মূলধন' && withdrawAmount > currentPrincipal) {
+                alert(`বর্তমান মূলধন ব্যালেন্স (${formatBanglaMoney(currentPrincipal)}) এর চেয়ে বেশি মূলধন উত্তোলন করা যাবে না!`);
+                return;
+            }
+
+            if (withdrawType === 'মুনাফা' && withdrawAmount > profitInfo.availableRunningProfit + 0.01) {
+                alert(`রানিং উত্তোলনযোগ্য মুনাফা (${formatBanglaMoney(profitInfo.availableRunningProfit)}) এর চেয়ে বেশি মুনাফা উত্তোলন করা যাবে না!`);
+                return;
+            }
+
+            isSavingDepositTransaction = true;
+            const saveBtn = document.getElementById('depTxSaveBtn');
+            const origText = saveBtn ? saveBtn.innerText : 'সেভ';
+            if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.innerText = 'সেভ হচ্ছে...';
+            }
+
+            try {
+                const userInfo = getActiveSomitiUserInfo();
+                const txNumber = (document.getElementById('depTxNumber').value || '').trim() || generateDepositTransactionNumber();
+                const txDate = (document.getElementById('depTxRunDate').value || '').trim() || new Date().toISOString().split('T')[0];
+                const depNo = String(activeDepTxPassbook.depositAccNumber || activeDepTxPassbook.id || '').trim();
+                const mem = activeDepTxPassbook.member || {};
+
+                const newPrincipal = withdrawType === 'মূলধন'
+                    ? Math.max(0, currentPrincipal - withdrawAmount)
+                    : currentPrincipal;
+
+                const txPayload = {
+                    transactionNumber: txNumber,
+                    date: txDate,
+                    depositAccNumber: depNo,
+                    accNumber: activeDepTxPassbook.accNumber || '',
+                    nid: mem.nid || activeDepTxPassbook.nid || '',
+                    memberName: mem.name || activeDepTxPassbook.memberName || '',
+                    depositType: activeDepTxPassbook.depositType || '',
+                    tenure: activeDepTxPassbook.tenure || '',
+                    interestRate: activeDepTxPassbook.interestRate || '',
+                    nextProfitDate: profitInfo.nextProfitDate,
+                    runningProfitBeforeTx: profitInfo.availableRunningProfit,
+                    withdrawType: withdrawType,
+                    withdrawAmount: withdrawAmount,
+                    principalBeforeTx: currentPrincipal,
+                    principalAfterTx: newPrincipal,
+                    remarks: remarks,
+                    issuedByUserId: document.getElementById('depTxIssuerId').value.trim() || userInfo.userId,
+                    issuedByUserName: document.getElementById('depTxIssuerName').value.trim() || userInfo.userName,
+                    branch: document.getElementById('depTxIssuerBranch').value.trim() || userInfo.branch,
+                    createdAt: new Date().toISOString()
+                };
+
+                // ১. ট্রানজেকশন রেকর্ড সেভ করা
+                await window.setDoc(window.doc(window.db, "deposit_transactions", txNumber), txPayload);
+
+                // ২. মূলধন উত্তোলন হলে ডিপোজিট বইয়ের মূলধন আপডেট করা (এবং শূন্য হলে Closed করা)
+                const updatedBookFields = {
+                    lastTransactionNumber: txNumber,
+                    lastTransactionDate: txDate,
+                    lastIssuedByUserId: txPayload.issuedByUserId,
+                    lastIssuedByUserName: txPayload.issuedByUserName,
+                    updatedAt: new Date().toISOString()
+                };
+
+                if (withdrawType === 'মূলধন') {
+                    updatedBookFields.amount = newPrincipal;
+                    if (newPrincipal <= 0) {
+                        updatedBookFields.status = 'Closed';
+                    }
+                }
+
+                await window.setDoc(
+                    window.doc(window.db, "deposits", depNo),
+                    updatedBookFields,
+                    { merge: true }
+                );
+
+                // লোকাল স্টেট ও ক্যাশ রিফ্রেশ
+                activeDepTxPassbook = { ...activeDepTxPassbook, ...updatedBookFields };
+                depTxMatchedPassbooks = depTxMatchedPassbooks.map(b =>
+                    String(b.depositAccNumber || b.id || '').trim() === depNo ? activeDepTxPassbook : b
+                );
+                await refreshSomitiDepositsCache(true);
+                await selectDepositPassbookForTransaction(depNo);
+
+                alert(`${withdrawType} উত্তোলন সফলভাবে সেভ হয়েছে!\nট্রানজেকশন নং: ${txNumber}\nপ্রদানকারী: ${txPayload.issuedByUserName} (${txPayload.issuedByUserId})`);
+            } catch (e) {
+                console.error(e);
+                alert('ট্রানজেকশন সেভ করতে সমস্যা হয়েছে!');
+            } finally {
+                isSavingDepositTransaction = false;
+                if (saveBtn) {
+                    saveBtn.disabled = false;
+                    saveBtn.innerText = origText;
+                }
+            }
+        }
+
+        function clearDepositTransactionUI() {
+            depTxMatchedPassbooks = [];
+            activeDepTxPassbook = null;
+            activeDepTxHistoryList = [];
+
+            const userInfo = getActiveSomitiUserInfo();
+            const todayStr = new Date().toISOString().split('T')[0];
+
+            const searchEl = document.getElementById('depTxSearchInput');
+            if (searchEl) searchEl.value = '';
+
+            const issuerIdEl = document.getElementById('depTxIssuerId');
+            const issuerNameEl = document.getElementById('depTxIssuerName');
+            const issuerBranchEl = document.getElementById('depTxIssuerBranch');
+            const runDateEl = document.getElementById('depTxRunDate');
+            const txnNoEl = document.getElementById('depTxNumber');
+
+            if (issuerIdEl) issuerIdEl.value = userInfo.userId;
+            if (issuerNameEl) issuerNameEl.value = userInfo.userName;
+            if (issuerBranchEl) issuerBranchEl.value = userInfo.branch;
+            if (runDateEl) runDateEl.value = todayStr;
+            if (txnNoEl) txnNoEl.value = generateDepositTransactionNumber();
+
+            const passbookWrap = document.getElementById('depTxPassbooksWrapper');
+            const infoBox = document.getElementById('depTxDepositorFullInfoBox');
+            const formEl = document.getElementById('depTxWithdrawForm');
+            const historyWrap = document.getElementById('depTxRecentHistoryWrapper');
+
+            if (passbookWrap) passbookWrap.style.display = 'none';
+            if (infoBox) {
+                infoBox.innerHTML = '';
+                infoBox.style.display = 'none';
+            }
+            if (formEl) {
+                formEl.reset();
+                formEl.style.display = 'none';
+            }
+            if (historyWrap) historyWrap.style.display = 'none';
         }
 
         // =========================================================================
