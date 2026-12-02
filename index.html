@@ -3398,9 +3398,18 @@
             "একচল্লিশ", "বিয়াল্লিশ", "তেতাল্লিশ", "চুয়াল্লিশ", "পঁয়তাল্লিশ", "ছেচল্লিশ", "সাতচল্লিশ", "আটচল্লিশ", "উনপঞ্চাশ", "পঞ্চাশ"
         ];
 
-        function buildFiftyYearOptionsHtml() {
-            return BANGLA_YEAR_WORDS
-                .map((word, idx) => `<option value="${word} বছর">${idx + 1} — ${word} বছর</option>`)
+        const DEPOSIT_TENURE_LIST = [
+            { label: "এক মাস", years: 1 / 12 },
+            { label: "ছয় মাস", years: 6 / 12 },
+            ...BANGLA_YEAR_WORDS.map((word, idx) => ({
+                label: `${word} বছর`,
+                years: idx + 1
+            }))
+        ];
+
+        function buildDepositTenureOptionsHtml() {
+            return DEPOSIT_TENURE_LIST
+                .map(item => `<option value="${item.label}">${item.label}</option>`)
                 .join('');
         }
 
@@ -3591,7 +3600,7 @@
 
         async function renderNewDepositUI(container) {
             activeDepositMemberRecord = null;
-            const yearOptionsHtml = buildFiftyYearOptionsHtml();
+            const tenureOptionsHtml = buildDepositTenureOptionsHtml();
 
             container.innerHTML = `
                 <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
@@ -3655,17 +3664,19 @@
                         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
                             <div>
                                 <label for="depTypeInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ডিপোজিটের ধরন:</label>
-                                <input type="text" id="depTypeInput" list="depositTypeDatalist" placeholder="এককালীন সিলেক্ট বা লিখুন..." style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                <input type="text" id="depTypeInput" list="depositTypeDatalist" placeholder="এককালীন, মাসিক মুনাফা বা বাৎসরিক মুনাফা..." style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
                                 <datalist id="depositTypeDatalist">
                                     <option value="এককালীন">এককালীন</option>
+                                    <option value="মাসিক মুনাফা">মাসিক মুনাফা</option>
+                                    <option value="বাৎসরিক মুনাফা">বাৎসরিক মুনাফা</option>
                                 </datalist>
                             </div>
 
                             <div>
-                                <label for="depTenureSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ (১ থেকে ৫০ বছর):</label>
+                                <label for="depTenureSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ (১ মাস, ৬ মাস ও ১–৫০ বছর):</label>
                                 <select id="depTenureSelect" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
                                     <option value="">মেয়াদ নির্বাচন করুন...</option>
-                                    ${yearOptionsHtml}
+                                    ${tenureOptionsHtml}
                                 </select>
                             </div>
 
@@ -3775,6 +3786,7 @@
                 const mem = activeDepositMemberRecord.member || {};
                 const nom = activeDepositMemberRecord.nominee || {};
                 const memberAccNo = String(activeDepositMemberRecord.accNumber || activeDepositMemberRecord.id || '').trim();
+                const interestAmount = calculateDepositInterestAmount(depAmount, depInterest, depTenure);
 
                 const depositPayload = {
                     depositAccNumber: depositAccNumber,
@@ -3791,6 +3803,7 @@
                     tenure: depTenure,
                     interestRate: depInterest,
                     amount: depAmount,
+                    interestAmount: interestAmount,
                     member: mem,
                     nominee: nom,
                     createdAt: new Date().toISOString()
@@ -3834,6 +3847,7 @@
 
             await populateDepositTopBarAutoFields();
         }
+
         // =========================================================================
         // ডিপোজিট ব্যবস্থাপনা: সার্চ/আপডেট (Deposit-2)
         // =========================================================================
@@ -3850,6 +3864,10 @@
         function parseDepositTenureYears(tenureStr) {
             const raw = String(tenureStr || '').trim();
             if (!raw) return 0;
+            const matchedItem = DEPOSIT_TENURE_LIST.find(item => item.label === raw);
+            if (matchedItem) return matchedItem.years;
+            if (raw.includes('এক মাস')) return 1 / 12;
+            if (raw.includes('ছয় মাস') || raw.includes('৬ মাস')) return 6 / 12;
             const wordIndex = BANGLA_YEAR_WORDS.findIndex(w => raw.includes(w));
             if (wordIndex !== -1) return wordIndex + 1;
             const digitMatch = raw.match(/\d+/);
@@ -3885,7 +3903,7 @@
         async function renderDepositSearchUpdateUI(container) {
             matchedDepositsList = [];
             activeEditingDepositRecord = null;
-            const yearOptionsHtml = buildFiftyYearOptionsHtml();
+            const tenureOptionsHtml = buildDepositTenureOptionsHtml();
 
             container.innerHTML = `
                 <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
@@ -3975,10 +3993,10 @@
                             </div>
 
                             <div>
-                                <label for="depUpdTenure" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ (১ থেকে ৫০ বছর):</label>
+                                <label for="depUpdTenure" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ (১ মাস, ৬ মাস ও ১–৫০ বছর):</label>
                                 <select id="depUpdTenure" onchange="recalculateDepositInterestPreview()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
                                     <option value="">মেয়াদ নির্বাচন করুন...</option>
-                                    ${yearOptionsHtml}
+                                    ${tenureOptionsHtml}
                                 </select>
                             </div>
 
