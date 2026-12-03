@@ -606,6 +606,8 @@
                 await renderDepositTransactionUI(formArea);
             } else if (moduleKey === 'Deposit-4') {
                 await renderDepositorListUI(formArea);
+            } else if (moduleKey === 'Deposit-5') {
+                await renderDepositHistoryUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -5475,6 +5477,430 @@
             if (noticeEl) noticeEl.style.display = 'block';
             if (tableWrap) tableWrap.style.display = 'none';
             if (badgeEl) badgeEl.style.display = 'none';
+        } 
+        // =========================================================================
+        // ডিপোজিট ব্যবস্থাপনা: হিস্টরি (Deposit-5)
+        // =========================================================================
+        let depHistoryMatchedList = [];
+        let depHistoryTxByDepositNo = {};
+
+        async function renderDepositHistoryUI(container) {
+            depHistoryMatchedList = [];
+            depHistoryTxByDepositNo = {};
+
+            const userInfo = getActiveSomitiUserInfo();
+            const todayStr = new Date().toISOString().split('T')[0];
+
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 30px; border-radius: 16px; border: 1.5px solid #cbd5e1; max-width: 100%;">
+                    <!-- বড় হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; border-bottom: 2.5px solid #1e3c72; padding-bottom: 16px; margin-bottom: 24px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 25px;">ডিপোজিট হিস্টরি ও ট্রানজ্যাকশন রিপোর্ট</h3>
+                            <p style="margin: 6px 0 0; font-size: 15px; color: #475569;">এক বা একাধিক Account Number, NID অথবা Deposit Number দিয়ে সার্চ করে ডিপোজিটরের সকল তথ্য ও ট্রানজ্যাকশন দেখুন ও প্রিন্ট করুন</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 8px 18px; border-radius: 22px; font-weight: bold; font-size: 14px;">DEPOSIT HISTORY</span>
+                    </div>
+
+                    <!-- বর্তমান লগইন / প্রিন্টার ইউজারের তথ্য বার -->
+                    <div style="background: #ffffff; padding: 20px; border-radius: 14px; border: 1px solid #cbd5e1; margin-bottom: 22px; box-shadow: 0 4px 12px rgba(0,0,0,0.04);">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 16px;">বর্তমান ইউজার ও রিপোর্ট তথ্য (প্রিন্টার ইউজার)</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:6px; font-size:14px;">প্রিন্টার User ID:</label>
+                                <input type="text" id="depHistPrinterId" value="${userInfo.userId}" readonly style="width:100%; padding:12px 14px; border:1px solid #cbd5e1; border-radius:10px; box-sizing:border-box; background:#eef2f6; font-weight:bold; font-size:15px; color:#1e3c72;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:6px; font-size:14px;">প্রিন্টার User Name:</label>
+                                <input type="text" id="depHistPrinterName" value="${userInfo.userName}" readonly style="width:100%; padding:12px 14px; border:1px solid #cbd5e1; border-radius:10px; box-sizing:border-box; background:#eef2f6; font-weight:bold; font-size:15px; color:#1e3c72;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:6px; font-size:14px;">ব্রাঞ্চ:</label>
+                                <input type="text" id="depHistPrinterBranch" value="${userInfo.branch}" readonly style="width:100%; padding:12px 14px; border:1px solid #cbd5e1; border-radius:10px; box-sizing:border-box; background:#eef2f6; font-weight:bold; font-size:15px;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:6px; font-size:14px;">তারিখ:</label>
+                                <input type="date" id="depHistDate" value="${todayStr}" readonly style="width:100%; padding:12px 14px; border:1px solid #cbd5e1; border-radius:10px; box-sizing:border-box; background:#eef2f6; font-weight:bold; font-size:15px;">
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- বড় সার্চ ও ক্লিয়ার ও প্রিন্ট কন্ট্রোল ফর্ম -->
+                    <div style="background: #eef4ff; padding: 22px; border-radius: 14px; border: 1.5px solid #90caf9; margin-bottom: 24px;">
+                        <label for="depHistSearchInput" style="display:block; font-weight:bold; color:#1e3c72; font-size:16px; margin-bottom:10px;">
+                            Account Number, NID অথবা Deposit Number (একাধিক দিতে কমা বা স্পেস ব্যবহার করুন):
+                        </label>
+                        <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center;">
+                            <input type="text" id="depHistSearchInput" placeholder="যেমন: 100001, 200001 বা NID লিখুন..." style="flex: 1; min-width: 280px; padding: 14px 16px; border: 1.5px solid #cbd5e1; border-radius: 10px; background: white; font-size: 16px;">
+                            <button type="button" onclick="searchDepositHistoryRecords()" style="padding: 14px 26px; background: #1e3c72; color: white; border: none; border-radius: 10px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                                সার্চ
+                            </button>
+                            <button type="button" onclick="clearDepositHistoryUI()" style="padding: 14px 22px; background: #6c757d; color: white; border: none; border-radius: 10px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                                ক্লিয়ার
+                            </button>
+                            <button type="button" onclick="printDepositHistoryReport()" style="padding: 14px 26px; background: #0d9488; color: white; border: none; border-radius: 10px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                                প্রিন্ট
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- প্রাথমিক নির্দেশনা -->
+                    <div id="depHistInitialNotice" style="background: #ffffff; border: 1.5px dashed #94a3b8; color: #475569; padding: 28px; border-radius: 14px; text-align: center; font-size: 16px; font-weight: bold;">
+                        এক বা একাধিক Account Number, NID অথবা Deposit Number লিখে "সার্চ" বাটনে ক্লিক করুন।
+                    </div>
+
+                    <!-- হিস্টরি ফলাফল কন্টেইনার -->
+                    <div id="depHistResultsWrapper" style="display: none;"></div>
+                </div>
+            `;
+
+            await refreshSomitiDepositsCache(true);
+            await refreshSomitiMembersCache(true);
+        }
+
+        function buildDepositorOnlyInfoHtml(mem, rec) {
+            const photoHtml = mem.photoBase64
+                ? `<img src="${mem.photoBase64}" alt="Depositor Photo" style="width: 104px; height: 118px; object-fit: cover; border-radius: 10px; border: 2px solid #1e3c72;">`
+                : `<div style="width: 104px; height: 118px; border: 1.5px dashed #94a3b8; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #64748b; font-size: 13px; background: #f8fafc;">ছবি নেই</div>`;
+
+            return `
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; background: #f8fafc; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 18px;">
+                    <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap;">
+                        ${photoHtml}
+                        <div>
+                            <h4 style="margin: 0 0 6px; color: #1e3c72; font-size: 20px;">ডিপোজিটর: ${mem.name || rec.memberName || '-'}</h4>
+                            <p style="margin: 3px 0; font-size: 14px; color: #334155;">
+                                <b>Account Number:</b> <span style="color: #1e3c72; font-weight: bold;">${rec.accNumber || '-'}</span> |
+                                <b>Deposit Number:</b> <span style="color: #0f766e; font-weight: bold;">${rec.depositAccNumber || '-'}</span> |
+                                <b>NID:</b> <b>${mem.nid || rec.nid || '-'}</b>
+                            </p>
+                            <p style="margin: 3px 0; font-size: 14px; color: #334155;">
+                                <b>মোবাইল:</b> ${mem.mobile || '-'} |
+                                <b>পেশা:</b> ${mem.profession || '-'} |
+                                <b>জন্ম তারিখ:</b> ${mem.dob || '-'}
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; font-size: 14px; margin-bottom: 20px;">
+                    <div style="background: #f8fafc; padding: 11px 14px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                        <span style="color: #64748b; font-size: 12px; display: block;">পিতার নাম</span>
+                        <b>${mem.fatherName || '-'}</b>
+                    </div>
+                    <div style="background: #f8fafc; padding: 11px 14px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                        <span style="color: #64748b; font-size: 12px; display: block;">মায়ের নাম</span>
+                        <b>${mem.motherName || '-'}</b>
+                    </div>
+                    <div style="background: #f8fafc; padding: 11px 14px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                        <span style="color: #64748b; font-size: 12px; display: block;">স্বামী/স্ত্রী</span>
+                        <b>${mem.spouseName || '-'}</b>
+                    </div>
+                    <div style="background: #f8fafc; padding: 11px 14px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                        <span style="color: #64748b; font-size: 12px; display: block;">ধর্ম ও লিঙ্গ</span>
+                        <b>${mem.religion || '-'} / ${mem.gender || '-'}</b>
+                    </div>
+                    <div style="background: #f8fafc; padding: 11px 14px; border-radius: 8px; border: 1px solid #e2e8f0; grid-column: span 2;">
+                        <span style="color: #64748b; font-size: 12px; display: block;">ঠিকানা</span>
+                        <b>${mem.address || '-'}</b>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderDepositHistoryCards(records, txMap) {
+            const wrapper = document.getElementById('depHistResultsWrapper');
+            if (!wrapper) return;
+
+            if (!records || records.length === 0) {
+                wrapper.innerHTML = `
+                    <div style="background: #ffffff; padding: 24px; border-radius: 12px; border: 1px solid #cbd5e1; text-align: center; color: #64748b; font-weight: bold;">
+                        কোনো হিস্টরি রেকর্ড পাওয়া যায়নি
+                    </div>
+                `;
+                wrapper.style.display = 'block';
+                return;
+            }
+
+            const printerId = (document.getElementById('depHistPrinterId')?.value || '').trim();
+            const printerName = (document.getElementById('depHistPrinterName')?.value || '').trim();
+            const printerBranch = (document.getElementById('depHistPrinterBranch')?.value || '').trim();
+            const reportDate = (document.getElementById('depHistDate')?.value || '').trim();
+
+            let html = `
+                <div id="depHistPrintableContent" style="background: #ffffff; padding: 26px; border-radius: 14px; border: 2px solid #1e3c72; box-shadow: 0 8px 24px rgba(0,0,0,0.06);">
+                    <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 14px; border-bottom: 2.5px solid #1e3c72; padding-bottom: 14px; margin-bottom: 22px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">ডিপোজিট গ্রাহকের পূর্ণ হিস্টরি ও ট্রানজ্যাকশন বিবরণ</h3>
+                            <p style="margin: 5px 0 0; font-size: 13.5px; color: #334155;">
+                                <b>প্রিন্ট করা ইউজার:</b> ${printerName || '-'} (ID: <b>${printerId || '-'}</b>) |
+                                <b>ব্রাঞ্চ:</b> ${printerBranch || '-'} |
+                                <b>তারিখ:</b> ${reportDate || '-'}
+                            </p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 18px; font-weight: bold; font-size: 13px;">মোট রেকর্ড: ${records.length}</span>
+                    </div>
+            `;
+
+            records.forEach((rec, index) => {
+                const depNo = String(rec.depositAccNumber || '').trim();
+                const mem = rec.memberDetails || rec.member || {};
+                const txList = txMap[depNo] || [];
+                const profitInfo = computeDepositProfitScheduleAndAccrued(rec, txList);
+
+                const openerId = rec.userId || '-';
+                const openerName = rec.userName || '-';
+                const openerBranch = rec.branch || '-';
+
+                const totalProfitWithdrawn = txList
+                    .filter(t => t.withdrawType === 'মুনাফা')
+                    .reduce((sum, t) => sum + (parseFloat(t.withdrawAmount) || 0), 0);
+                const totalPrincipalWithdrawn = txList
+                    .filter(t => t.withdrawType === 'মূলধন')
+                    .reduce((sum, t) => sum + (parseFloat(t.withdrawAmount) || 0), 0);
+
+                let txRowsHtml = '';
+                if (txList.length === 0) {
+                    txRowsHtml = `
+                        <tr>
+                            <td colspan="8" style="padding: 14px; text-align: center; color: #64748b; border: 1px solid #cbd5e1;">
+                                এই ডিপোজিট অ্যাকাউন্টে এখনো কোনো ট্রানজ্যাকশন হয়নি।
+                            </td>
+                        </tr>
+                    `;
+                } else {
+                    txRowsHtml = txList.map((tx, tIdx) => `
+                        <tr>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1; font-weight: bold;">${tIdx + 1}</td>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1; font-weight: bold; color: #1e3c72;">${tx.transactionNumber || tx.id || '-'}</td>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1;">${tx.date || '-'}</td>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1; font-weight: bold;">${tx.withdrawType || '-'} উত্তোলন</td>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1; font-weight: bold; color: #0f766e;">${formatBanglaMoney(tx.withdrawAmount)}</td>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1; font-weight: bold;">${tx.issuedByUserId || '-'}</td>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1;">${tx.issuedByUserName || '-'}</td>
+                            <td style="padding: 9px 11px; border: 1px solid #cbd5e1;">${tx.remarks || '-'}</td>
+                        </tr>
+                    `).join('');
+                }
+
+                html += `
+                    <div style="background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 14px; padding: 22px; margin-bottom: 24px; box-shadow: 0 4px 14px rgba(0,0,0,0.04);">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; background: #e3f2fd; padding: 12px 16px; border-radius: 10px; margin-bottom: 18px;">
+                            <div style="font-size: 16px; font-weight: bold; color: #1e3c72;">
+                                #${index + 1} — ডিপোজিট নং: ${depNo} (Account: ${rec.accNumber || '-'})
+                            </div>
+                            <span style="background: ${rec.status === 'Closed' ? '#fee2e2' : '#dcfce7'}; color: ${rec.status === 'Closed' ? '#b91c1c' : '#15803d'}; padding: 4px 12px; border-radius: 16px; font-weight: bold; font-size: 13px;">
+                                ${rec.status || 'Active'}
+                            </span>
+                        </div>
+
+                        ${buildDepositorOnlyInfoHtml(mem, rec)}
+
+                        <!-- ডিপোজিট ও ওপেনার ইউজারের তথ্য -->
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; font-size: 14px; margin-bottom: 18px;">
+                            <div style="background: #f0f9ff; padding: 11px 14px; border-radius: 8px; border: 1px solid #bae6fd;">
+                                <span style="color: #0369a1; font-size: 12px; display: block;">ডিপোজিট খোলার তারিখ</span>
+                                <b>${rec.date || '-'}</b>
+                            </div>
+                            <div style="background: #f0f9ff; padding: 11px 14px; border-radius: 8px; border: 1px solid #bae6fd;">
+                                <span style="color: #0369a1; font-size: 12px; display: block;">ডিপোজিটের ধরন ও মেয়াদ</span>
+                                <b>${rec.depositType || '-'} (${rec.tenure || '-'})</b>
+                            </div>
+                            <div style="background: #f0f9ff; padding: 11px 14px; border-radius: 8px; border: 1px solid #bae6fd;">
+                                <span style="color: #0369a1; font-size: 12px; display: block;">ইন্টারেস্ট (%) ও পরবর্তী তারিখ</span>
+                                <b>${rec.interestRate || '-'} | ${profitInfo.nextProfitDate}</b>
+                            </div>
+                            <div style="background: #f0f9ff; padding: 11px 14px; border-radius: 8px; border: 1px solid #bae6fd;">
+                                <span style="color: #0369a1; font-size: 12px; display: block;">বর্তমান মূলধন ব্যালেন্স</span>
+                                <b style="color: #15803d;">${formatBanglaMoney(rec.amount)}</b>
+                            </div>
+                            <div style="background: #f0fdf4; padding: 11px 14px; border-radius: 8px; border: 1px solid #bbf7d0;">
+                                <span style="color: #15803d; font-size: 12px; display: block;">রানিং নিট মুনাফা</span>
+                                <b style="color: #0f766e;">${formatBanglaMoney(profitInfo.availableRunningProfit)}</b>
+                            </div>
+                            <div style="background: #fffbeb; padding: 11px 14px; border-radius: 8px; border: 1px solid #fde68a; grid-column: span 2;">
+                                <span style="color: #b45309; font-size: 12px; display: block;">যে ইউজার ডিপোজিট খুলেছিল (ওপেনার তথ্য)</span>
+                                <b>User ID: ${openerId} | নাম: ${openerName} | ব্রাঞ্চ: ${openerBranch}</b>
+                            </div>
+                        </div>
+
+                        <!-- ট্রানজ্যাকশন সারসংক্ষেপ ও টেবিল -->
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px;">
+                            <h5 style="margin: 0; color: #1e3c72; font-size: 15px;">ট্রানজ্যাকশন হিস্টরি (মোট: ${txList.length} টি)</h5>
+                            <div style="display: flex; gap: 10px; flex-wrap: wrap; font-size: 12.5px; font-weight: bold;">
+                                <span style="background: #dcfce7; color: #15803d; padding: 4px 10px; border-radius: 12px;">মুনাফা উত্তোলন: ${formatBanglaMoney(totalProfitWithdrawn)}</span>
+                                <span style="background: #fef3c7; color: #b45309; padding: 4px 10px; border-radius: 12px;">মূলধন উত্তোলন: ${formatBanglaMoney(totalPrincipalWithdrawn)}</span>
+                            </div>
+                        </div>
+
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 920px; width: 100%; border-collapse: collapse; font-size: 13.5px;">
+                                <thead>
+                                    <tr>
+                                        <th>ক্রমিক</th>
+                                        <th>ট্রানজ্যাকশন নং</th>
+                                        <th>তারিখ</th>
+                                        <th>ধরন</th>
+                                        <th>পরিমাণ</th>
+                                        <th>প্রদানকারী User ID</th>
+                                        <th>প্রদানকারী নাম</th>
+                                        <th>মন্তব্য</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${txRowsHtml}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                `;
+            });
+
+            html += `</div>`;
+            wrapper.innerHTML = html;
+            wrapper.style.display = 'block';
+        }
+
+        async function searchDepositHistoryRecords() {
+            const rawQuery = (document.getElementById('depHistSearchInput').value || '').trim();
+            if (!rawQuery) {
+                alert('অনুগ্রহ করে এক বা একাধিক Account Number, NID অথবা Deposit Number লিখুন!');
+                return;
+            }
+
+            const tokens = rawQuery
+                .split(/[\s,]+/)
+                .map(t => t.trim())
+                .filter(Boolean);
+
+            if (tokens.length === 0) return;
+
+            const allMerged = await loadAllDepositsWithMemberDetails();
+            const tokenSet = new Set(tokens);
+
+            const matchedAccs = new Set();
+            const matchedNids = new Set();
+            const matchedDepNos = new Set();
+
+            allMerged.forEach(rec => {
+                const depNo = String(rec.depositAccNumber || '').trim();
+                const accNo = String(rec.accNumber || '').trim();
+                const nid = String(rec.nid || '').trim();
+
+                if (tokenSet.has(depNo)) matchedDepNos.add(depNo);
+                if (accNo && tokenSet.has(accNo)) matchedAccs.add(accNo);
+                if (nid && tokenSet.has(nid)) matchedNids.add(nid);
+            });
+
+            const filtered = allMerged.filter(rec => {
+                const depNo = String(rec.depositAccNumber || '').trim();
+                const accNo = String(rec.accNumber || '').trim();
+                const nid = String(rec.nid || '').trim();
+                return matchedDepNos.has(depNo) ||
+                    (accNo && matchedAccs.has(accNo)) ||
+                    (nid && matchedNids.has(nid));
+            });
+
+            if (filtered.length === 0) {
+                alert('প্রদত্ত Account Number, NID বা Deposit Number-এ কোনো হিস্টরি পাওয়া যায়নি!');
+                return;
+            }
+
+            depHistoryMatchedList = sortDepositsGroupedByMemberAccount(filtered);
+            depHistoryTxByDepositNo = { ...depListAllTransactionsMap };
+
+            document.getElementById('depHistInitialNotice').style.display = 'none';
+            renderDepositHistoryCards(depHistoryMatchedList, depHistoryTxByDepositNo);
+        }
+
+        function printDepositHistoryReport() {
+            if (!depHistoryMatchedList || depHistoryMatchedList.length === 0) {
+                alert('প্রিন্ট করার মতো কোনো হিস্টরি নেই! প্রথমে সার্চ করুন।');
+                return;
+            }
+
+            renderDepositHistoryCards(depHistoryMatchedList, depHistoryTxByDepositNo);
+            const printableEl = document.getElementById('depHistPrintableContent');
+            if (!printableEl) return;
+
+            const printerId = (document.getElementById('depHistPrinterId')?.value || '').trim();
+            const printerName = (document.getElementById('depHistPrinterName')?.value || '').trim();
+            const printerBranch = (document.getElementById('depHistPrinterBranch')?.value || '').trim();
+            const reportDate = (document.getElementById('depHistDate')?.value || '').trim();
+
+            const printWin = window.open('', '_blank', 'width=1150,height=900');
+            printWin.document.write(`
+                <!DOCTYPE html>
+                <html lang="bn">
+                <head>
+                    <meta charset="UTF-8">
+                    <title>ডিপোজিট হিস্টরি রিপোর্ট</title>
+                    <style>
+                        body {
+                            font-family: 'SolaimanLipi', Arial, sans-serif;
+                            padding: 20px;
+                            color: #1e293b;
+                        }
+                        table {
+                            width: 100%;
+                            border-collapse: collapse;
+                            font-size: 12px;
+                        }
+                        th, td {
+                            border: 1px solid #cbd5e1;
+                            padding: 7px;
+                            text-align: left;
+                            word-break: break-word;
+                        }
+                        th {
+                            background: #e3f2fd;
+                            color: #1e3c72;
+                        }
+                        @media print {
+                            body { padding: 8px; }
+                        }
+                    </style>
+                </head>
+                <body>
+                    ${printableEl.innerHTML}
+                    <div style="margin-top: 24px; padding-top: 12px; border-top: 1px dashed #94a3b8; font-size: 12.5px; color: #334155;">
+                        <b>প্রিন্ট সম্পন্নকারী ইউজার:</b> ${printerName || '-'} (User ID: <b>${printerId || '-'}</b>) |
+                        <b>ব্রাঞ্চ:</b> ${printerBranch || '-'} |
+                        <b>প্রিন্ট তারিখ:</b> ${reportDate || '-'}
+                    </div>
+                    <script>
+                        window.onload = function() {
+                            window.print();
+                        };
+                    <\/script>
+                </body>
+                </html>
+            `);
+            printWin.document.close();
+        }
+
+        function clearDepositHistoryUI() {
+            depHistoryMatchedList = [];
+            depHistoryTxByDepositNo = {};
+
+            const userInfo = getActiveSomitiUserInfo();
+            const todayStr = new Date().toISOString().split('T')[0];
+
+            const searchEl = document.getElementById('depHistSearchInput');
+            if (searchEl) searchEl.value = '';
+
+            if (document.getElementById('depHistPrinterId')) document.getElementById('depHistPrinterId').value = userInfo.userId;
+            if (document.getElementById('depHistPrinterName')) document.getElementById('depHistPrinterName').value = userInfo.userName;
+            if (document.getElementById('depHistPrinterBranch')) document.getElementById('depHistPrinterBranch').value = userInfo.branch;
+            if (document.getElementById('depHistDate')) document.getElementById('depHistDate').value = todayStr;
+
+            const noticeEl = document.getElementById('depHistInitialNotice');
+            const wrapperEl = document.getElementById('depHistResultsWrapper');
+            if (noticeEl) noticeEl.style.display = 'block';
+            if (wrapperEl) {
+                wrapperEl.innerHTML = '';
+                wrapperEl.style.display = 'none';
+            }
         }
 
         // =========================================================================
