@@ -6356,7 +6356,7 @@
                 await clearSavingsDpsModule();
             } catch (e) {
                 console.error(e);
-                alert('সেভিং/ডিপিএস সেভ করতে সমস্যা হয়েছে!');
+                alert('সেভিং/ডিপিএস সেভ করতে সমস্যা হয়েছে!\n' + (e.code || '') + ' ' + (e.message || ''));
             } finally {
                 isSavingNewSavings = false;
                 if (saveBtn) {
