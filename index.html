@@ -3422,7 +3422,16 @@
                 .join('');
         }
 
-        async function generateNextDepositAccNumber() {
+       async function generateNextDepositAccNumber() {
+            try {
+                const counterSnap = await window.getDoc(window.doc(window.db, "appSettings", "counters"));
+                if (counterSnap.exists() && typeof counterSnap.data().lastDepositAcc === "number") {
+                    return String(counterSnap.data().lastDepositAcc + 1);
+                }
+            } catch (e) {
+                console.error(e);
+            }
+
             let maxSeq = 200000;
             try {
                 const snap = await window.getDocs(window.collection(window.db, "deposits"));
@@ -3440,6 +3449,45 @@
                 console.error(e);
             }
             return String(maxSeq + 1);
+        }
+
+        async function allocateUniqueDepositAccNumber() {
+            const counterRef = window.doc(window.db, "appSettings", "counters");
+
+            let fallbackMax = 200000;
+            const initialSnap = await window.getDoc(counterRef);
+            if (!initialSnap.exists() || typeof initialSnap.data().lastDepositAcc !== "number") {
+                const allSnap = await window.getDocs(window.collection(window.db, "deposits"));
+                allSnap.forEach(docSnap => {
+                    const data = docSnap.data() || {};
+                    const digits = String(data.depositAccNumber || docSnap.id || '').replace(/\D/g, '');
+                    if (digits) {
+                        const num = parseInt(digits, 10);
+                        if (!Number.isNaN(num) && num > fallbackMax) {
+                            fallbackMax = num;
+                        }
+                    }
+                });
+            }
+
+            const allocatedNumber = await window.runTransaction(window.db, async (transaction) => {
+                const counterDoc = await transaction.get(counterRef);
+                let currentLast = fallbackMax;
+
+                if (counterDoc.exists() && typeof counterDoc.data().lastDepositAcc === "number") {
+                    currentLast = counterDoc.data().lastDepositAcc;
+                }
+
+                const nextSeq = currentLast + 1;
+                transaction.set(counterRef, {
+                    lastDepositAcc: nextSeq,
+                    updatedAt: new Date().toISOString()
+                }, { merge: true });
+
+                return String(nextSeq);
+            });
+
+            return allocatedNumber;
         }
 
         async function refreshSomitiDepositsCache(force = false) {
@@ -3789,7 +3837,7 @@
             }
 
             try {
-                const depositAccNumber = await generateNextDepositAccNumber();
+                const depositAccNumber = await allocateUniqueDepositAccNumber();
                 const userInfo = getActiveSomitiUserInfo();
                 const todayStr = new Date().toISOString().split('T')[0];
                 const mem = activeDepositMemberRecord.member || {};
