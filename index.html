@@ -6030,7 +6030,7 @@
             if (elProfit) elProfit.value = r.profit > 0 ? savFormatMoney(r.profit) : '';
         }
 
-        async function generateNextSavingsAccNumber() {
+        async function savGetMaxExistingAccNumber() {
             let maxSeq = 300000;
             try {
                 const snap = await window.getDocs(window.collection(window.db, "savings"));
@@ -6045,12 +6045,46 @@
             } catch (e) {
                 console.error(e);
             }
-            return String(maxSeq + 1);
+            return maxSeq;
+        }
+
+        // ১০০০+ ইউজার একসাথে সেভ করলেও নম্বর ডুপ্লিকেট হবে না:
+        // কাউন্টার পড়া + নম্বর বাড়ানো + রেকর্ড লেখা — সব একটি Firestore ট্রানজেকশনে (atomic)
+        async function savAllocateAndSaveRecord(buildPayload) {
+            const counterRef = window.doc(window.db, "counters", "savings");
+            let seed = 300000;
+            const pre = await window.getDoc(counterRef);
+            if (!pre.exists()) {
+                seed = await savGetMaxExistingAccNumber();
+            }
+
+            return await window.runTransaction(window.db, async (tx) => {
+                const counterSnap = await tx.get(counterRef);
+                let last = seed;
+                if (counterSnap.exists()) {
+                    const v = parseInt(counterSnap.data().lastNumber, 10);
+                    last = Number.isNaN(v) ? seed : v;
+                }
+
+                // নিরাপত্তা: ওই নম্বরে আগে থেকে রেকর্ড থাকলে পরের ফাঁকা নম্বর নেবে
+                let next = last + 1;
+                let recRef = window.doc(window.db, "savings", String(next));
+                for (let i = 0; i < 20; i++) {
+                    const recSnap = await tx.get(recRef);
+                    if (!recSnap.exists()) break;
+                    next += 1;
+                    recRef = window.doc(window.db, "savings", String(next));
+                }
+
+                const accNo = String(next);
+                tx.set(recRef, buildPayload(accNo));
+                tx.set(counterRef, { lastNumber: next, updatedAt: new Date().toISOString() });
+                return accNo;
+            });
         }
 
         async function populateSavingsTopBarAutoFields() {
             const userInfo = getActiveSomitiUserInfo();
-            const nextAcc = await generateNextSavingsAccNumber();
 
             const elUserId = document.getElementById('savUserId');
             const elUserName = document.getElementById('savUserName');
@@ -6064,7 +6098,7 @@
             if (elBranch) elBranch.value = userInfo.branch;
             if (elStatus) elStatus.value = 'Active';
             if (elDate) elDate.value = savTodayLocalIso();
-            if (elAcc) elAcc.value = nextAcc;
+            if (elAcc) elAcc.value = 'সেভ করলে অটো হবে';
             savRecalculate();
         }
 
@@ -6279,28 +6313,33 @@
 
             try {
                 // প্রতিটি অ্যাকাউন্টের জন্য আলাদা নতুন সেভিং অ্যাকাউন্ট নম্বর
-                const savingsAccNumber = await generateNextSavingsAccNumber();
                 const userInfo = getActiveSomitiUserInfo();
                 const mem = activeSavingsMemberRecord.member || {};
                 const nom = activeSavingsMemberRecord.nominee || {};
                 const memberAccNo = String(activeSavingsMemberRecord.accNumber || activeSavingsMemberRecord.id || '').trim();
+                const userIdVal = document.getElementById('savUserId').value.trim() || userInfo.userId;
+                const userNameVal = document.getElementById('savUserName').value.trim() || userInfo.userName;
+                const branchVal = document.getElementById('savBranch').value.trim() || userInfo.branch;
+                const rateText = String(document.getElementById('savInterestInput').value || '').trim();
+                const createdAtIso = new Date().toISOString();
 
-                const savingsPayload = {
-                    savingsAccNumber: savingsAccNumber,
+                // সেভিং অ্যাকাউন্ট নম্বর সেভের মুহূর্তে ট্রানজেকশনে নির্ধারিত হয় (ডুপ্লিকেট হওয়ার সুযোগ নেই)
+                const savingsAccNumber = await savAllocateAndSaveRecord((accNo) => ({
+                    savingsAccNumber: accNo,
                     accNumber: memberAccNo,
                     nid: mem.nid || activeSavingsMemberRecord.nid || '',
                     memberName: mem.name || activeSavingsMemberRecord.name || '',
                     nomineeName: nom.name || activeSavingsMemberRecord.nomineeName || '',
-                    userId: document.getElementById('savUserId').value.trim() || userInfo.userId,
-                    userName: document.getElementById('savUserName').value.trim() || userInfo.userName,
-                    branch: document.getElementById('savBranch').value.trim() || userInfo.branch,
+                    userId: userIdVal,
+                    userName: userNameVal,
+                    branch: branchVal,
                     status: 'Active',
                     date: r.startIso,
                     savingsType: r.typeObj.label,
                     savingsTypeKey: r.typeObj.key,
                     tenure: r.tenureObj.label,
                     tenureMonths: r.tenureObj.months,
-                    interestRate: String(document.getElementById('savInterestInput').value || '').trim(),
+                    interestRate: rateText,
                     interestPercent: r.rate,
                     installmentAmount: r.amount,
                     totalInstallments: r.installments,
@@ -6309,10 +6348,8 @@
                     profitAmount: r.profit,
                     member: mem,
                     nominee: nom,
-                    createdAt: new Date().toISOString()
-                };
-
-                await window.setDoc(window.doc(window.db, "savings", savingsAccNumber), savingsPayload);
+                    createdAt: createdAtIso
+                }));
 
                 alert(`নতুন সেভিং/ডিপিএস অ্যাকাউন্ট সফলভাবে সেভ হয়েছে! সেভিং অ্যাকাউন্ট নং: ${savingsAccNumber}`);
                 await clearSavingsDpsModule();
