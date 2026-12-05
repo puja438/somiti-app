@@ -610,7 +610,9 @@
             } else if (moduleKey === 'Deposit-5') {
                 await renderDepositHistoryUI(formArea);
              } else if (moduleKey === 'Savings-1') {
-                await renderSavingsDpsUI(formArea);   
+                await renderSavingsDpsUI(formArea);
+             } else if (moduleKey === 'Savings-2') {
+                await renderSavingsSearchUpdateUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -6434,6 +6436,544 @@
             }
 
             await populateSavingsTopBarAutoFields();
+        }
+         // =========================================================================
+        // সেভিংস অ্যান্ড ডিপিএস: সার্চ/আপডেট (Savings-2)
+        // নির্ভরতা: Savings-1 এর কোড (SAV_TYPE_LIST, SAV_TENURE_LIST, sav... ফাংশনগুলো)
+        // =========================================================================
+        let savMatchedList = [];
+        let savActiveEditRecord = null;
+        let isUpdatingSavingsRecord = false;
+ 
+        function savEscapeHtml(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+ 
+        function savRecordNo(rec) {
+            return String((rec && (rec.savingsAccNumber || rec.id)) || '').trim();
+        }
+ 
+        function savSplitSearchTokens(query) {
+            return savBanglaDigitsToEnglish(query)
+                .split(/[\s,;،।]+/)
+                .map(t => t.trim())
+                .filter(Boolean);
+        }
+ 
+        // একাধিক নম্বর (কমা বা স্পেস দিয়ে আলাদা) লিখলেও সবগুলোর রেকর্ড বের করে
+        function savFilterRecords(allRecords, query) {
+            const tokens = Array.from(new Set(savSplitSearchTokens(query)));
+            const matchedMap = new Map();
+            const notFound = [];
+ 
+            tokens.forEach(tok => {
+                let found = false;
+                allRecords.forEach(rec => {
+                    const sNo = savRecordNo(rec);
+                    const accNo = savBanglaDigitsToEnglish(String(rec.accNumber || '').trim());
+                    const nid = savBanglaDigitsToEnglish(String(rec.nid || (rec.member && rec.member.nid) || '').trim());
+                    if (sNo === tok || accNo === tok || nid === tok) {
+                        matchedMap.set(sNo, rec);
+                        found = true;
+                    }
+                });
+                if (!found) notFound.push(tok);
+            });
+ 
+            const matched = Array.from(matchedMap.values()).sort((a, b) => {
+                const na = parseInt(savRecordNo(a).replace(/\D/g, ''), 10) || 0;
+                const nb = parseInt(savRecordNo(b).replace(/\D/g, ''), 10) || 0;
+                return na - nb;
+            });
+            return { matched, notFound, tokens };
+        }
+ 
+        async function savLoadAllRecords() {
+            const snap = await window.getDocs(window.collection(window.db, "savings"));
+            const arr = [];
+            snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
+            return arr;
+        }
+ 
+        // এডিট ফর্মের মান থেকে মেয়াদ-শেষ তারিখ, কিস্তি, মোট জমা ও মুনাফা হিসাব
+        function savComputeFromValues(typeLabel, tenureLabel, startIso, rateText, amount) {
+            const rate = savParseRate(rateText);
+            const typeObj = SAV_TYPE_LIST.find(t => t.label === typeLabel) || null;
+            const tenureObj = SAV_TENURE_LIST.find(t => t.label === tenureLabel) || null;
+            const result = { typeObj, tenureObj, startIso, rate, amount, maturityIso: '', installments: 0, totalDeposit: 0, profit: 0 };
+ 
+            if (tenureObj && startIso) {
+                result.maturityIso = savAddMonthsToIso(startIso, tenureObj.months);
+            }
+            if (typeObj && tenureObj && result.maturityIso) {
+                result.installments = savCountInstallments(typeObj.key, startIso, result.maturityIso, tenureObj.months);
+                result.totalDeposit = amount * result.installments;
+                result.profit = savCalcProfit(amount, rate, typeObj.perYear, result.installments);
+            }
+            return result;
+        }
+ 
+        function savUpdComputeAll() {
+            return savComputeFromValues(
+                (document.getElementById('savUpdType')?.value || '').trim(),
+                (document.getElementById('savUpdTenure')?.value || '').trim(),
+                (document.getElementById('savUpdDate')?.value || '').trim(),
+                document.getElementById('savUpdInterest')?.value || '',
+                parseFloat(document.getElementById('savUpdAmount')?.value || '0') || 0
+            );
+        }
+ 
+        function savUpdRecalculate() {
+            const r = savUpdComputeAll();
+            const elMat = document.getElementById('savUpdMaturityDate');
+            const elInst = document.getElementById('savUpdInstallments');
+            const elTotal = document.getElementById('savUpdTotalDeposit');
+            const elProfit = document.getElementById('savUpdProfit');
+ 
+            if (elMat) elMat.value = r.maturityIso ? savFormatDateDisplay(r.maturityIso) : '';
+            if (elInst) elInst.value = r.installments > 0 ? `${r.installments} টি` : '';
+            if (elTotal) elTotal.value = r.totalDeposit > 0 ? savFormatMoney(r.totalDeposit) : '';
+            if (elProfit) elProfit.value = r.profit > 0 ? savFormatMoney(r.profit) : '';
+        }
+ 
+        function savFillUserInfoBar(userId, userName, branch) {
+            const a = document.getElementById('savUpdUserId');
+            const b = document.getElementById('savUpdUserName');
+            const c = document.getElementById('savUpdBranch');
+            if (a) a.value = userId || '';
+            if (b) b.value = userName || '';
+            if (c) c.value = branch || '';
+        }
+ 
+        async function renderSavingsSearchUpdateUI(container) {
+            savMatchedList = [];
+            savActiveEditRecord = null;
+ 
+            const typeOptionsHtml = SAV_TYPE_LIST.map(t => `<option value="${t.label}">${t.label}</option>`).join('');
+            const tenureOptionsHtml = SAV_TENURE_LIST.map(t => `<option value="${t.label}">${t.label}</option>`).join('');
+ 
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <!-- মডিউল হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">সেভিংস অ্যান্ড ডিপিএস — সার্চ ও আপডেট</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">অ্যাকাউন্ট নাম্বার, NID বা সেভিং অ্যাকাউন্ট নাম্বার দিয়ে সার্চ করুন (একাধিক নম্বর কমা বা স্পেস দিয়ে লিখলেও সবগুলো আসবে)</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">SEARCH & UPDATE</span>
+                    </div>
+ 
+                    <!-- সার্চ ও ক্লিয়ার বার -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="savSearchQueryInput" style="font-weight: bold; color: #1e3c72;">Acc নং / NID / সেভিং Acc নং:</label>
+                        <input type="text" id="savSearchQueryInput" placeholder="যেমন: 100003 বা 300001, 300002" style="flex: 1; min-width: 230px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                        <button type="button" onclick="searchSavingsRecordsForUpdate()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            সার্চ
+                        </button>
+                        <button type="button" onclick="clearSavingsSearchUpdateModule()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            ক্লিয়ার
+                        </button>
+                    </div>
+ 
+                    <!-- ধাপ ১: ইউজার তথ্য (অপরিবর্তনযোগ্য) -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">ইউজার তথ্য (অপরিবর্তনযোগ্য)</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ইউজার আইডি:</label>
+                                <input type="text" id="savUpdUserId" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ইউজার নাম:</label>
+                                <input type="text" id="savUpdUserName" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px;">ব্রাঞ্চ:</label>
+                                <input type="text" id="savUpdBranch" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                        </div>
+                    </div>
+ 
+                    <!-- সদস্য ও নমিনির সম্পূর্ণ তথ্য -->
+                    <div id="savUpdMemberSection" style="display: none; margin-bottom: 20px;"></div>
+ 
+                    <!-- সেভিং অ্যাকাউন্ট তালিকা -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 22px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+                            <h4 style="margin: 0; color: #1e3c72; font-size: 15px;">সেভিং/ডিপিএস অ্যাকাউন্ট তালিকা (সিলেক্ট করে এডিট করুন)</h4>
+                            <span id="savMatchedCountBadge" style="background: #e0f2fe; color: #0369a1; padding: 4px 12px; border-radius: 16px; font-size: 12px; font-weight: bold;">পাওয়া গেছে: 0</span>
+                        </div>
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 1250px; border-collapse: collapse; font-size: 13px;">
+                                <thead>
+                                    <tr>
+                                        <th>সেভিং অ্যাকাউন্ট নং</th>
+                                        <th>সদস্য Acc নং</th>
+                                        <th>NID</th>
+                                        <th>সদস্যের নাম</th>
+                                        <th>ধরন</th>
+                                        <th>মেয়াদ</th>
+                                        <th>সুদের হার</th>
+                                        <th>কিস্তি (টাকা)</th>
+                                        <th>খোলার তারিখ</th>
+                                        <th>মেয়াদ শেষ</th>
+                                        <th>মুনাফা</th>
+                                        <th>সিলেক্ট</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="savSearchResultTableBody">
+                                    <tr><td colspan="12" style="padding: 16px; text-align: center; color: #64748b;">Acc নম্বর, NID বা সেভিং অ্যাকাউন্ট নম্বর দিয়ে সার্চ করুন।</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+ 
+                    <!-- ধাপ ২: এডিট ফর্ম -->
+                    <form id="savingsEditForm" onsubmit="updateSelectedSavingsRecord(event)" style="display: none; background: #ffffff; padding: 20px; border-radius: 12px; border: 2px solid #1e3c72; box-shadow: 0 6px 18px rgba(0,0,0,0.05);">
+                        <h4 style="margin: 0 0 16px; color: #1e3c72; border-bottom: 1px solid #e2e8f0; padding-bottom: 10px;">
+                            নির্বাচিত সেভিং/ডিপিএস তথ্য এডিট
+                        </h4>
+ 
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px;">
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সেভিং অ্যাকাউন্ট নং:</label>
+                                <input type="text" id="savUpdAccNo" readonly style="width:100%; padding:10px 12px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
+                            </div>
+ 
+                            <div>
+                                <label for="savUpdDate" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">খোলার তারিখ:</label>
+                                <input type="date" id="savUpdDate" onchange="savUpdRecalculate()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+ 
+                            <div>
+                                <label for="savUpdType" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সঞ্চয়ের ধরন:</label>
+                                <select id="savUpdType" onchange="savUpdRecalculate()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                    <option value="">ধরন নির্বাচন করুন...</option>
+                                    ${typeOptionsHtml}
+                                </select>
+                            </div>
+ 
+                            <div>
+                                <label for="savUpdTenure" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ:</label>
+                                <select id="savUpdTenure" onchange="savUpdRecalculate()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                    <option value="">মেয়াদ নির্বাচন করুন...</option>
+                                    ${tenureOptionsHtml}
+                                </select>
+                            </div>
+ 
+                            <div>
+                                <label for="savUpdInterest" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সুদের হার (%):</label>
+                                <input type="text" id="savUpdInterest" oninput="savUpdRecalculate()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+ 
+                            <div>
+                                <label for="savUpdAmount" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">টাকার পরিমাণ (প্রতি কিস্তি):</label>
+                                <input type="number" id="savUpdAmount" min="0" step="any" oninput="savUpdRecalculate()" required style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+ 
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ সম্পূর্ণ হওয়ার তারিখ:</label>
+                                <input type="text" id="savUpdMaturityDate" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+ 
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মোট কিস্তি সংখ্যা:</label>
+                                <input type="text" id="savUpdInstallments" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+ 
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মোট জমা:</label>
+                                <input type="text" id="savUpdTotalDeposit" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+ 
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#0f766e;">মুনাফার পরিমাণ:</label>
+                                <input type="text" id="savUpdProfit" readonly style="width:100%; padding:10px 12px; border:1px solid #5eead4; border-radius:8px; box-sizing:border-box; background:#f0fdfa; color:#0f766e; font-weight:bold;">
+                            </div>
+                        </div>
+ 
+                        <div style="display: flex; justify-content: flex-end; gap: 12px;">
+                            <button type="submit" id="savUpdateSaveBtn" style="padding: 12px 28px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                                আপডেট
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            `;
+ 
+            const userInfo = getActiveSomitiUserInfo();
+            savFillUserInfoBar(userInfo.userId, userInfo.userName, userInfo.branch);
+        }
+ 
+        function renderSavingsSearchListTable(records) {
+            const tbody = document.getElementById('savSearchResultTableBody');
+            const badge = document.getElementById('savMatchedCountBadge');
+            if (badge) badge.innerText = `পাওয়া গেছে: ${records ? records.length : 0}`;
+            if (!tbody) return;
+ 
+            if (!records || records.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="12" style="padding: 16px; text-align: center; color: #64748b;">কোনো সেভিং/ডিপিএস রেকর্ড পাওয়া যায়নি</td></tr>`;
+                return;
+            }
+ 
+            const activeNo = savActiveEditRecord ? savRecordNo(savActiveEditRecord) : '';
+            let html = '';
+            records.forEach(item => {
+                const no = savRecordNo(item);
+                const mem = item.member || {};
+                const isSelected = no === activeNo;
+                html += `
+                    <tr style="${isSelected ? 'background-color: #fff8db;' : ''}">
+                        <td style="font-weight: bold; color: #1e3c72;">${savEscapeHtml(no) || '-'}</td>
+                        <td style="font-weight: bold;">${savEscapeHtml(item.accNumber) || '-'}</td>
+                        <td>${savEscapeHtml(mem.nid || item.nid) || '-'}</td>
+                        <td style="font-weight: bold;">${savEscapeHtml(mem.name || item.memberName) || '-'}</td>
+                        <td>${savEscapeHtml(item.savingsType) || '-'}</td>
+                        <td>${savEscapeHtml(item.tenure) || '-'}</td>
+                        <td>${savEscapeHtml(item.interestRate) || '-'}</td>
+                        <td style="font-weight: bold;">${savFormatMoney(item.installmentAmount)}</td>
+                        <td>${savEscapeHtml(savFormatDateDisplay(item.date)) || '-'}</td>
+                        <td>${savEscapeHtml(savFormatDateDisplay(item.maturityDate)) || '-'}</td>
+                        <td style="font-weight: bold; color: #0f766e;">${savFormatMoney(item.profitAmount)}</td>
+                        <td>
+                            <button type="button" onclick="selectSavingsRecordForEdit('${savEscapeHtml(no)}')" style="padding: 6px 14px; background: #1e3c72; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold;">
+                                এডিট
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            });
+            tbody.innerHTML = html;
+        }
+ 
+        async function searchSavingsRecordsForUpdate() {
+            const query = (document.getElementById('savSearchQueryInput').value || '').trim();
+            if (!query) {
+                alert('অনুগ্রহ করে অ্যাকাউন্ট নাম্বার, NID অথবা সেভিং অ্যাকাউন্ট নাম্বার লিখুন!');
+                return;
+            }
+ 
+            let allRecords = [];
+            try {
+                allRecords = await savLoadAllRecords();
+            } catch (e) {
+                console.error(e);
+                alert('সেভিং/ডিপিএস তথ্য লোড করতে সমস্যা হয়েছে!\n' + (e.code || '') + ' ' + (e.message || ''));
+                return;
+            }
+ 
+            const { matched, notFound } = savFilterRecords(allRecords, query);
+ 
+            if (matched.length === 0) {
+                savMatchedList = [];
+                savActiveEditRecord = null;
+                document.getElementById('savingsEditForm').style.display = 'none';
+                const memberBox = document.getElementById('savUpdMemberSection');
+                memberBox.style.display = 'none';
+                memberBox.innerHTML = '';
+                renderSavingsSearchListTable([]);
+                alert('এই নম্বরে কোনো সেভিং/ডিপিএস অ্যাকাউন্ট পাওয়া যায়নি!');
+                return;
+            }
+ 
+            savMatchedList = matched;
+            await selectSavingsRecordForEdit(savRecordNo(matched[0]));
+ 
+            if (notFound.length > 0) {
+                alert('এই নম্বরগুলোতে কোনো অ্যাকাউন্ট পাওয়া যায়নি: ' + notFound.join(', '));
+            }
+        }
+ 
+        async function selectSavingsRecordForEdit(accNo) {
+            const target = savMatchedList.find(r => savRecordNo(r) === String(accNo).trim());
+            if (!target) return;
+ 
+            savActiveEditRecord = target;
+            savFillUserInfoBar(target.userId, target.userName, target.branch);
+ 
+            // মেয়াদ তালিকায় না থাকলে (পুরোনো ডাটা) অপশন যোগ করে নেয়
+            const tenureSel = document.getElementById('savUpdTenure');
+            if (target.tenure && !Array.from(tenureSel.options).some(o => o.value === target.tenure)) {
+                const opt = document.createElement('option');
+                opt.value = target.tenure;
+                opt.textContent = target.tenure;
+                tenureSel.appendChild(opt);
+            }
+ 
+            document.getElementById('savUpdAccNo').value = savRecordNo(target);
+            document.getElementById('savUpdDate').value = target.date || '';
+            document.getElementById('savUpdType').value = target.savingsType || '';
+            document.getElementById('savUpdTenure').value = target.tenure || '';
+            document.getElementById('savUpdInterest').value = target.interestRate || '';
+            document.getElementById('savUpdAmount').value = target.installmentAmount ?? 0;
+ 
+            savUpdRecalculate();
+            document.getElementById('savingsEditForm').style.display = 'block';
+            renderSavingsSearchListTable(savMatchedList);
+ 
+            // সদস্য ও নমিনির সম্পূর্ণ তথ্য (সদস্য তালিকা থেকে; না পেলে সেভিং খোলার সময়ের তথ্য)
+            const memberBox = document.getElementById('savUpdMemberSection');
+            let memberRecord = null;
+            try {
+                const members = await refreshSomitiMembersCache(false);
+                const wantedAcc = String(target.accNumber || '').trim();
+                memberRecord = members.find(m => String(m.accNumber || m.id || '').trim() === wantedAcc) || null;
+            } catch (e) {
+                console.error(e);
+            }
+            if (!memberRecord) {
+                memberRecord = {
+                    id: target.accNumber,
+                    accNumber: target.accNumber,
+                    status: 'Active',
+                    member: target.member || {},
+                    nominee: target.nominee || {}
+                };
+            }
+            // দ্রুত দুটি সিলেক্ট করলে পুরোনো অনুরোধ নতুনটাকে মুছে না ফেলে তার ব্যবস্থা
+            if (savActiveEditRecord && savRecordNo(savActiveEditRecord) === savRecordNo(target)) {
+                memberBox.innerHTML = buildDepositMemberNomineeCardHtml(memberRecord);
+                memberBox.style.display = 'block';
+            }
+        }
+ 
+        async function updateSelectedSavingsRecord(event) {
+            if (event) event.preventDefault();
+            if (isUpdatingSavingsRecord) return;
+ 
+            if (!savActiveEditRecord) {
+                alert('প্রথমে সার্চ করে একটি সেভিং/ডিপিএস অ্যাকাউন্ট নির্বাচন করুন!');
+                return;
+            }
+ 
+            const accNo = savRecordNo(savActiveEditRecord);
+            const r = savUpdComputeAll();
+ 
+            if (!accNo) {
+                alert('সেভিং অ্যাকাউন্ট নম্বর পাওয়া যায়নি!');
+                return;
+            }
+            if (!r.startIso) {
+                alert('অনুগ্রহ করে খোলার তারিখ দিন!');
+                return;
+            }
+            if (!r.typeObj || !r.tenureObj) {
+                alert('অনুগ্রহ করে সঞ্চয়ের ধরন এবং মেয়াদ নির্বাচন করুন!');
+                return;
+            }
+            if (r.rate <= 0) {
+                alert('অনুগ্রহ করে সুদের হার লিখুন!');
+                return;
+            }
+            if (r.amount <= 0) {
+                alert('অনুগ্রহ করে টাকার পরিমাণ লিখুন!');
+                return;
+            }
+            if (r.installments <= 0) {
+                alert('মেয়াদ অনুযায়ী কিস্তির সংখ্যা হিসাব করা যায়নি!');
+                return;
+            }
+ 
+            isUpdatingSavingsRecord = true;
+            const btn = document.getElementById('savUpdateSaveBtn');
+            const origText = btn ? btn.innerText : 'আপডেট';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerText = 'আপডেট হচ্ছে...';
+            }
+ 
+            try {
+                const currentUser = getActiveSomitiUserInfo();
+                const loadedVersion = String(savActiveEditRecord.updatedAt || savActiveEditRecord.createdAt || '');
+ 
+                // শুধু এডিট করা ফিল্ডগুলো আপডেট হয় (অন্য ফিল্ড অক্ষুণ্ণ থাকে)
+                const changedFields = {
+                    date: r.startIso,
+                    savingsType: r.typeObj.label,
+                    savingsTypeKey: r.typeObj.key,
+                    tenure: r.tenureObj.label,
+                    tenureMonths: r.tenureObj.months,
+                    interestRate: String(document.getElementById('savUpdInterest').value || '').trim(),
+                    interestPercent: r.rate,
+                    installmentAmount: r.amount,
+                    totalInstallments: r.installments,
+                    totalDeposit: r.totalDeposit,
+                    maturityDate: r.maturityIso,
+                    profitAmount: r.profit,
+                    updatedAt: new Date().toISOString(),
+                    updatedByUserId: currentUser.userId || '',
+                    updatedByUserName: currentUser.userName || ''
+                };
+ 
+                const ref = window.doc(window.db, "savings", accNo);
+                await window.runTransaction(window.db, async (tx) => {
+                    const snap = await tx.get(ref);
+                    if (!snap.exists()) {
+                        throw new Error('SAV_MISSING');
+                    }
+                    const data = snap.data() || {};
+                    const serverVersion = String(data.updatedAt || data.createdAt || '');
+                    // অন্য ইউজার এর মধ্যে আপডেট করে ফেললে তার তথ্য মুছে ফেলা হবে না
+                    if (serverVersion !== loadedVersion) {
+                        throw new Error('SAV_CONFLICT');
+                    }
+                    tx.update(ref, changedFields);
+                });
+ 
+                const updatedRecord = { ...savActiveEditRecord, ...changedFields };
+                savActiveEditRecord = updatedRecord;
+                savMatchedList = savMatchedList.map(item => savRecordNo(item) === accNo ? updatedRecord : item);
+ 
+                savUpdRecalculate();
+                renderSavingsSearchListTable(savMatchedList);
+                alert(`সেভিং অ্যাকাউন্ট নম্বর ${accNo} সফলভাবে আপডেট হয়েছে!`);
+            } catch (e) {
+                console.error(e);
+                if (e && e.message === 'SAV_CONFLICT') {
+                    alert('এই অ্যাকাউন্টটি ইতিমধ্যে অন্য কোনো ইউজার আপডেট করেছেন। অনুগ্রহ করে আবার সার্চ করে সর্বশেষ তথ্য নিয়ে আপডেট করুন।');
+                } else if (e && e.message === 'SAV_MISSING') {
+                    alert('এই সেভিং অ্যাকাউন্টটি আর পাওয়া যাচ্ছে না!');
+                } else {
+                    alert('সেভিং/ডিপিএস আপডেট করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+                }
+            } finally {
+                isUpdatingSavingsRecord = false;
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = origText;
+                }
+            }
+        }
+ 
+        function clearSavingsSearchUpdateModule() {
+            savMatchedList = [];
+            savActiveEditRecord = null;
+ 
+            const searchEl = document.getElementById('savSearchQueryInput');
+            const formEl = document.getElementById('savingsEditForm');
+            const memberBox = document.getElementById('savUpdMemberSection');
+            if (searchEl) searchEl.value = '';
+            if (formEl) {
+                formEl.reset();
+                formEl.style.display = 'none';
+            }
+            if (memberBox) {
+                memberBox.innerHTML = '';
+                memberBox.style.display = 'none';
+            }
+            ['savUpdMaturityDate', 'savUpdInstallments', 'savUpdTotalDeposit', 'savUpdProfit'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.value = '';
+            });
+ 
+            const userInfo = getActiveSomitiUserInfo();
+            savFillUserInfoBar(userInfo.userId, userInfo.userName, userInfo.branch);
+            renderSavingsSearchListTable([]);
         }
 
         // =========================================================================
