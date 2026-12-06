@@ -613,6 +613,8 @@
                 await renderSavingsDpsUI(formArea);
              } else if (moduleKey === 'Savings-2') {
                 await renderSavingsSearchUpdateUI(formArea);
+             } else if (moduleKey === 'Loan-1') {
+                await renderLoanApplicationUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -6974,6 +6976,666 @@
             const userInfo = getActiveSomitiUserInfo();
             savFillUserInfoBar(userInfo.userId, userInfo.userName, userInfo.branch);
             renderSavingsSearchListTable([]);
+        }
+                    // =========================================================================
+        // লোন ব্যবস্থাপনা: লোন আবেদন (Loan-1)
+        // =========================================================================
+        let activeLoanMemberRecord = null;
+        let isSavingLoanApplication = false;
+ 
+        const LOAN_TYPE_LIST = [
+            { label: "দৈনিক", key: "daily" },
+            { label: "সাপ্তাহিক", key: "weekly" },
+            { label: "মাসিক", key: "monthly" }
+        ];
+ 
+        const LOAN_NUMBER_WORDS = ["এক", "দুই", "তিন", "চার", "পাঁচ", "ছয়", "সাত", "আট", "নয়", "দশ", "এগারো"];
+ 
+        // মেয়াদ: এক মাস ... এগারো মাস, তারপর এক বছর ... দশ বছর
+        const LOAN_TENURE_LIST = (function () {
+            const list = [];
+            for (let m = 1; m <= 11; m++) {
+                list.push({ label: `${LOAN_NUMBER_WORDS[m - 1]} মাস`, months: m });
+            }
+            for (let y = 1; y <= 10; y++) {
+                list.push({ label: `${LOAN_NUMBER_WORDS[y - 1]} বছর`, months: y * 12 });
+            }
+            return list;
+        })();
+ 
+        // আগের লোন এই স্ট্যাটাসে থাকলে একই NID এ নতুন আবেদন করা যাবে
+        const LOAN_REAPPLY_STATUSES = ['Closed', 'Rejected'];
+ 
+        const LOAN_STATUS_LABELS = {
+            Pending: 'অনুমোদনের অপেক্ষায়',
+            Approved: 'অনুমোদিত',
+            Disbursed: 'বিতরণ হয়েছে',
+            Active: 'চলমান',
+            Closed: 'পরিশোধিত',
+            Rejected: 'বাতিল'
+        };
+ 
+        function loanTodayLocalIso() {
+            const d = new Date();
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        }
+ 
+        function loanAddMonthsToIso(isoDateStr, monthsToAdd) {
+            const parts = String(isoDateStr || '').split('-');
+            if (parts.length !== 3) return '';
+            const year = parseInt(parts[0], 10);
+            const month = parseInt(parts[1], 10) - 1;
+            const day = parseInt(parts[2], 10);
+            if ([year, month, day].some(n => Number.isNaN(n))) return '';
+            const result = new Date(year, month + monthsToAdd, 1);
+            const lastDay = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate();
+            result.setDate(Math.min(day, lastDay));
+            const rY = result.getFullYear();
+            const rM = String(result.getMonth() + 1).padStart(2, '0');
+            const rD = String(result.getDate()).padStart(2, '0');
+            return `${rY}-${rM}-${rD}`;
+        }
+ 
+        function loanFormatDateDisplay(iso) {
+            const p = String(iso || '').split('-');
+            if (p.length !== 3) return '';
+            return `${p[2]}-${p[1]}-${p[0]}`;
+        }
+ 
+        function loanBanglaDigitsToEnglish(str) {
+            const map = { '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4', '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9' };
+            return String(str || '').replace(/[০-৯]/g, ch => map[ch]);
+        }
+ 
+        function loanParseRate(rateStr) {
+            const cleaned = loanBanglaDigitsToEnglish(rateStr).replace(/[^\d.]/g, '');
+            const val = parseFloat(cleaned);
+            return Number.isNaN(val) ? 0 : val;
+        }
+ 
+        function loanFormatMoney(num) {
+            const val = Number(num) || 0;
+            return val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' টাকা';
+        }
+ 
+        function loanRound2(num) {
+            return Math.round((Number(num) || 0) * 100) / 100;
+        }
+ 
+        // কিস্তির সংখ্যা মেয়াদ থেকে: দৈনিক = মেয়াদের মোট দিন, সাপ্তাহিক = মোট সপ্তাহ, মাসিক = মোট মাস
+        function loanCountInstallments(typeKey, startIso, maturityIso, months) {
+            if (typeKey === 'monthly') return months;
+            const s = startIso.split('-').map(Number);
+            const e = maturityIso.split('-').map(Number);
+            const days = Math.round((Date.UTC(e[0], e[1] - 1, e[2]) - Date.UTC(s[0], s[1] - 1, s[2])) / 86400000);
+            if (typeKey === 'weekly') return Math.floor(days / 7);
+            return days;
+        }
+ 
+        // হিসাব: সার্ভিস চার্জ = ঋণ × হার ÷ ১০০ (পুরো ঋণের উপর একবার)
+        //        মোট = ঋণ + সার্ভিস চার্জ,  কিস্তি = মোট ÷ কিস্তির সংখ্যা (পরের পূর্ণ টাকায় রাউন্ড-আপ)
+        // *** হিসাবের নিয়ম বদলাতে চাইলে শুধু এই ফাংশনটি বদলান ***
+        function loanCompute(typeLabel, tenureLabel, startIso, amount, rateText) {
+            const typeObj = LOAN_TYPE_LIST.find(t => t.label === typeLabel) || null;
+            const tenureObj = LOAN_TENURE_LIST.find(t => t.label === tenureLabel) || null;
+            const rate = loanParseRate(rateText);
+            const principal = Number(amount) || 0;
+ 
+            const serviceCharge = loanRound2(principal * rate / 100);
+            const totalPayable = loanRound2(principal + serviceCharge);
+ 
+            let maturityIso = '';
+            let installments = 0;
+            if (tenureObj && startIso) {
+                maturityIso = loanAddMonthsToIso(startIso, tenureObj.months);
+            }
+            if (typeObj && tenureObj && maturityIso) {
+                installments = loanCountInstallments(typeObj.key, startIso, maturityIso, tenureObj.months);
+            }
+            const installmentAmount = installments > 0 && totalPayable > 0 ? Math.ceil(totalPayable / installments) : 0;
+ 
+            return { typeObj, tenureObj, startIso, rate, principal, serviceCharge, totalPayable, maturityIso, installments, installmentAmount };
+        }
+ 
+        function loanRecalculate() {
+            const r = loanCompute(
+                (document.getElementById('loanTypeSelect')?.value || '').trim(),
+                (document.getElementById('loanTenureSelect')?.value || '').trim(),
+                (document.getElementById('loanDate')?.value || '').trim() || loanTodayLocalIso(),
+                parseFloat(document.getElementById('loanAmountInput')?.value || '0') || 0,
+                document.getElementById('loanRateInput')?.value || ''
+            );
+ 
+            const elCharge = document.getElementById('loanServiceChargeAmount');
+            const elTotal = document.getElementById('loanTotalPayable');
+            const elInst = document.getElementById('loanInstallmentCount');
+            const elEach = document.getElementById('loanInstallmentAmount');
+            const elMat = document.getElementById('loanMaturityDate');
+            const elSummary = document.getElementById('loanSummaryText');
+ 
+            if (elCharge) elCharge.value = r.principal > 0 && r.rate > 0 ? loanFormatMoney(r.serviceCharge) : '';
+            if (elTotal) elTotal.value = r.principal > 0 ? loanFormatMoney(r.totalPayable) : '';
+            if (elInst) elInst.value = r.installments > 0 ? `${r.installments} টি` : '';
+            if (elEach) elEach.value = r.installmentAmount > 0 ? loanFormatMoney(r.installmentAmount) : '';
+            if (elMat) elMat.value = r.maturityIso ? loanFormatDateDisplay(r.maturityIso) : '';
+ 
+            if (elSummary) {
+                if (r.typeObj && r.tenureObj && r.principal > 0 && r.installmentAmount > 0) {
+                    elSummary.innerHTML =
+                        `<b>${r.tenureObj.label}</b> মেয়াদে <b>${loanFormatMoney(r.principal)}</b> ঋণ। ` +
+                        `মোট পরিশোধ <b>${loanFormatMoney(r.totalPayable)}</b>, ` +
+                        `<b>${r.installments} টি ${r.typeObj.label}</b> কিস্তিতে প্রতি কিস্তি ` +
+                        `<b style="color:#15803d;">${loanFormatMoney(r.installmentAmount)}</b>।`;
+                } else {
+                    elSummary.innerText = 'ঋণের ধরন, মেয়াদ, পরিমাণ ও হার দিলে এখানে সারাংশ দেখাবে।';
+                }
+            }
+        }
+ 
+        function loanNidKey(nid, accNumber) {
+            const cleanNid = loanBanglaDigitsToEnglish(nid).replace(/[^A-Za-z0-9]/g, '');
+            if (cleanNid) return cleanNid;
+            return 'ACC' + loanBanglaDigitsToEnglish(accNumber).replace(/[^A-Za-z0-9]/g, '');
+        }
+ 
+        // এই NID এ আগে থেকে চলমান/অপেক্ষমাণ লোন আছে কি না দেখে (সার্চের সময় আগাম সতর্কতার জন্য)
+        async function loanFindExistingForKey(nidKey) {
+            const lockSnap = await window.getDoc(window.doc(window.db, "loan_nid_index", nidKey));
+            if (!lockSnap.exists()) return null;
+            const prevNo = String((lockSnap.data() || {}).loanNumber || '').trim();
+            if (!prevNo) return null;
+            const loanSnap = await window.getDoc(window.doc(window.db, "loans", prevNo));
+            if (!loanSnap.exists()) return null;
+            const status = (loanSnap.data() || {}).status || '';
+            if (LOAN_REAPPLY_STATUSES.includes(status)) return null;
+            return { loanNumber: prevNo, status };
+        }
+ 
+        async function loanGetMaxExistingNumber() {
+            let maxSeq = 400000;
+            const snap = await window.getDocs(window.collection(window.db, "loans"));
+            snap.forEach(docSnap => {
+                const data = docSnap.data() || {};
+                const digits = String(data.loanNumber || docSnap.id || '').replace(/\D/g, '');
+                if (digits) {
+                    const num = parseInt(digits, 10);
+                    if (!Number.isNaN(num) && num > maxSeq) maxSeq = num;
+                }
+            });
+            return maxSeq;
+        }
+ 
+        // ১০০০+ ইউজার একসাথে আবেদন করলেও:
+        //  • লোন নম্বর ডুপ্লিকেট হবে না (কাউন্টার ট্রানজেকশনে)
+        //  • একই NID এ একসাথে দুটি আবেদন হবে না (NID লক ট্রানজেকশনে যাচাই)
+        async function loanAllocateAndSave(nidKey, buildPayload) {
+            const counterRef = window.doc(window.db, "counters", "loans");
+            const lockRef = window.doc(window.db, "loan_nid_index", nidKey);
+ 
+            let seed = 400000;
+            const pre = await window.getDoc(counterRef);
+            if (!pre.exists()) {
+                seed = await loanGetMaxExistingNumber();
+            }
+ 
+            return await window.runTransaction(window.db, async (tx) => {
+                const counterSnap = await tx.get(counterRef);
+                const lockSnap = await tx.get(lockRef);
+ 
+                // একই NID এ আগের লোন থাকলে (বাতিল/পরিশোধিত না হলে) নতুন আবেদন আটকায়
+                if (lockSnap.exists()) {
+                    const prevNo = String((lockSnap.data() || {}).loanNumber || '').trim();
+                    if (prevNo) {
+                        const prevSnap = await tx.get(window.doc(window.db, "loans", prevNo));
+                        if (prevSnap.exists()) {
+                            const prevStatus = (prevSnap.data() || {}).status || '';
+                            if (!LOAN_REAPPLY_STATUSES.includes(prevStatus)) {
+                                const err = new Error('LOAN_EXISTS');
+                                err.loanNumber = prevNo;
+                                err.loanStatus = prevStatus;
+                                throw err;
+                            }
+                        }
+                    }
+                }
+ 
+                let last = seed;
+                if (counterSnap.exists()) {
+                    const v = parseInt(counterSnap.data().lastNumber, 10);
+                    last = Number.isNaN(v) ? seed : v;
+                }
+ 
+                let next = last + 1;
+                let loanRef = window.doc(window.db, "loans", String(next));
+                let free = false;
+                for (let i = 0; i < 50; i++) {
+                    const recSnap = await tx.get(loanRef);
+                    if (!recSnap.exists()) { free = true; break; }
+                    next += 1;
+                    loanRef = window.doc(window.db, "loans", String(next));
+                }
+                if (!free) throw new Error('ফাঁকা লোন নম্বর পাওয়া যায়নি');
+ 
+                const loanNo = String(next);
+                const nowIso = new Date().toISOString();
+                tx.set(loanRef, buildPayload(loanNo));
+                tx.set(counterRef, { lastNumber: next, updatedAt: nowIso });
+                tx.set(lockRef, { loanNumber: loanNo, updatedAt: nowIso });
+                return loanNo;
+            });
+        }
+ 
+        function loanPopulateTopBar() {
+            const userInfo = getActiveSomitiUserInfo();
+            const elUserId = document.getElementById('loanUserId');
+            const elUserName = document.getElementById('loanUserName');
+            const elBranch = document.getElementById('loanBranch');
+            const elStatus = document.getElementById('loanStatus');
+            const elDate = document.getElementById('loanDate');
+            const elNo = document.getElementById('loanNumber');
+ 
+            if (elUserId) elUserId.value = userInfo.userId;
+            if (elUserName) elUserName.value = userInfo.userName;
+            if (elBranch) elBranch.value = userInfo.branch;
+            if (elStatus) elStatus.value = 'অনুমোদনের অপেক্ষায়';
+            if (elDate) elDate.value = loanTodayLocalIso();
+            if (elNo) elNo.value = 'সেভ করলে অটো হবে';
+            loanRecalculate();
+        }
+ 
+        // ---------- UI সহায়ক ----------
+        function loanStepTitleHtml(num, title) {
+            return `
+                <div style="display:flex; align-items:center; gap:10px; margin: 0 0 14px;">
+                    <span style="background:#1e3c72; color:white; width:26px; height:26px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font-size:13px; font-weight:bold;">${num}</span>
+                    <h4 style="margin:0; color:#1e3c72; font-size:16px;">${title}</h4>
+                </div>`;
+        }
+ 
+        function loanInputHtml(id, label, extraAttrs) {
+            return `
+                <div>
+                    <label for="${id}" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="text" id="${id}" ${extraAttrs || ''} style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                </div>`;
+        }
+ 
+        function loanReadonlyHtml(id, label, tone) {
+            const t = tone === 'green'
+                ? 'border:1px solid #86efac; background:#dcfce7; color:#15803d;'
+                : (tone === 'blue'
+                    ? 'border:1px solid #90caf9; background:#e3f2fd; color:#1e3c72;'
+                    : 'border:1px solid #cbd5e1; background:#eef2f6;');
+            return `
+                <div>
+                    <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="text" id="${id}" readonly style="width:100%; padding:10px 12px; ${t} border-radius:8px; box-sizing:border-box; font-weight:bold;">
+                </div>`;
+        }
+ 
+        async function renderLoanApplicationUI(container) {
+            activeLoanMemberRecord = null;
+            const typeOptionsHtml = LOAN_TYPE_LIST.map(t => `<option value="${t.label}">${t.label}</option>`).join('');
+            const tenureOptionsHtml = LOAN_TENURE_LIST.map(t => `<option value="${t.label}">${t.label}</option>`).join('');
+ 
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <!-- মডিউল হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">লোন ব্যবস্থাপনা — লোন আবেদন</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">Active সদস্যের অ্যাকাউন্ট নাম্বার বা NID দিয়ে সার্চ করে লোনের আবেদন করুন (একটি NID এ একটি লোন)</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">NEW LOAN APPLICATION</span>
+                    </div>
+ 
+                    <!-- সার্চ ও ক্লিয়ার বার -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="loanMemberSearchInput" style="font-weight: bold; color: #1e3c72;">সদস্যের Acc Number বা NID:</label>
+                        <input type="text" id="loanMemberSearchInput" placeholder="অ্যাকাউন্ট নাম্বার বা এনআইডি লিখুন..." style="flex: 1; min-width: 220px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                        <button type="button" onclick="searchMemberForLoanApplication()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            সার্চ করুন
+                        </button>
+                        <button type="button" onclick="clearLoanApplicationModule()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">
+                            ক্লিয়ার
+                        </button>
+                    </div>
+ 
+                    <!-- ইউজার ও আবেদনের অটোমেটিক তথ্য -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">অটোমেটিক ইউজার ও আবেদনের তথ্য</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px;">
+                            ${loanReadonlyHtml('loanUserId', 'ইউজার আইডি:')}
+                            ${loanReadonlyHtml('loanUserName', 'ইউজার নাম:')}
+                            ${loanReadonlyHtml('loanBranch', 'ব্রাঞ্চ:')}
+                            ${loanReadonlyHtml('loanStatus', 'আবেদনের স্ট্যাটাস:', 'green')}
+                            <div>
+                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">তারিখ (রানিং ডেট):</label>
+                                <input type="date" id="loanDate" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                            </div>
+                            ${loanReadonlyHtml('loanNumber', 'লোন নং:', 'blue')}
+                        </div>
+                    </div>
+ 
+                    <!-- ধাপ ১: সদস্য ও নমিনির সম্পূর্ণ তথ্য (সার্চের পর আসে) -->
+                    <div id="loanMemberNomineeSection" style="display: none; margin-bottom: 20px;"></div>
+ 
+                    <!-- ধাপ ২: গ্রান্টারের তথ্য (এডিট করা যাবে) -->
+                    <div id="loanGrantorSection" style="display: none; background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                            ${loanStepTitleHtml('২', 'গ্রান্টারের তথ্য')}
+                            <button type="button" onclick="loanCopyMemberAddressToGrantor()" style="padding: 6px 14px; background: #e3f2fd; color: #1e3c72; border: 1px solid #90caf9; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 12px; margin-bottom: 14px;">
+                                সদস্যের ঠিকানা কপি করুন
+                            </button>
+                        </div>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
+                            ${loanInputHtml('loanGrName', 'গ্রান্টারের নাম: <span style="color:#dc2626;">*</span>', 'placeholder="পূর্ণ নাম"')}
+                            ${loanInputHtml('loanGrFather', 'পিতা / স্বামীর নাম:', '')}
+                            ${loanInputHtml('loanGrNid', 'গ্রান্টারের NID: <span style="color:#dc2626;">*</span>', 'placeholder="এনআইডি নাম্বার"')}
+                            ${loanInputHtml('loanGrMobile', 'মোবাইল নাম্বার: <span style="color:#dc2626;">*</span>', 'placeholder="মোবাইল নাম্বার"')}
+                            ${loanInputHtml('loanGrOccupation', 'পেশা:', '')}
+                            <div>
+                                <label for="loanGrRelation" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সদস্যের সাথে সম্পর্ক:</label>
+                                <input type="text" id="loanGrRelation" list="loanGrRelationList" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                <datalist id="loanGrRelationList">
+                                    <option value="পিতা"></option><option value="মাতা"></option><option value="ভাই"></option><option value="বোন"></option>
+                                    <option value="স্বামী"></option><option value="স্ত্রী"></option><option value="ছেলে"></option><option value="মেয়ে"></option>
+                                    <option value="আত্মীয়"></option><option value="প্রতিবেশী"></option><option value="বন্ধু"></option>
+                                </datalist>
+                            </div>
+                        </div>
+                        <div style="margin-top: 14px;">
+                            <label for="loanGrAddress" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">গ্রান্টারের ঠিকানা: <span style="color:#dc2626;">*</span></label>
+                            <textarea id="loanGrAddress" rows="2" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold; font-family:inherit;"></textarea>
+                        </div>
+                    </div>
+ 
+                    <!-- ধাপ ৩: ঋণের তথ্য -->
+                    <div id="loanTermsSection" style="display: none; background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        ${loanStepTitleHtml('৩', 'ঋণের তথ্য')}
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
+                            <div>
+                                <label for="loanTypeSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ঋণের ধরন: <span style="color:#dc2626;">*</span></label>
+                                <select id="loanTypeSelect" onchange="loanRecalculate()" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                    <option value="">ধরন নির্বাচন করুন...</option>
+                                    ${typeOptionsHtml}
+                                </select>
+                            </div>
+                            <div>
+                                <label for="loanTenureSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ: <span style="color:#dc2626;">*</span></label>
+                                <select id="loanTenureSelect" onchange="loanRecalculate()" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                    <option value="">মেয়াদ নির্বাচন করুন...</option>
+                                    ${tenureOptionsHtml}
+                                </select>
+                            </div>
+                            <div>
+                                <label for="loanAmountInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ঋণের পরিমাণ (টাকা): <span style="color:#dc2626;">*</span></label>
+                                <input type="number" id="loanAmountInput" min="0" step="any" oninput="loanRecalculate()" placeholder="ঋণের পরিমাণ..." style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+                            <div>
+                                <label for="loanRateInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সার্ভিস চার্জ হার (%): <span style="color:#dc2626;">*</span></label>
+                                <input type="text" id="loanRateInput" oninput="loanRecalculate()" placeholder="যেমন: ১০% বা 10" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            </div>
+                            ${loanReadonlyHtml('loanServiceChargeAmount', 'সার্ভিস চার্জের পরিমাণ:')}
+                            ${loanReadonlyHtml('loanTotalPayable', 'মূল টাকা ও সার্ভিস চার্জসহ মোট:', 'green')}
+                            ${loanReadonlyHtml('loanInstallmentCount', 'কিস্তির সংখ্যা:')}
+                            ${loanReadonlyHtml('loanInstallmentAmount', 'প্রতি কিস্তির পরিমাণ:', 'green')}
+                            ${loanReadonlyHtml('loanMaturityDate', 'মেয়াদ শেষের তারিখ (আনুমানিক):')}
+                        </div>
+ 
+                        <!-- সারাংশ -->
+                        <div id="loanSummaryText" style="margin-top: 16px; padding: 12px 16px; background: #f0f9ff; border: 1px solid #bae6fd; border-left: 5px solid #0284c7; border-radius: 8px; font-size: 14px; color: #0c4a6e; line-height: 1.6;">
+                            ঋণের ধরন, মেয়াদ, পরিমাণ ও হার দিলে এখানে সারাংশ দেখাবে।
+                        </div>
+                    </div>
+ 
+                    <!-- সেভ ও ক্লিয়ার বাটন -->
+                    <div style="display: flex; justify-content: flex-end; gap: 12px; flex-wrap: wrap;">
+                        <button type="button" onclick="clearLoanApplicationModule()" style="padding: 12px 22px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 15px;">
+                            ক্লিয়ার
+                        </button>
+                        <button type="button" id="saveLoanApplicationBtn" onclick="saveLoanApplication()" style="padding: 12px 30px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 16px;">
+                            আবেদন সেভ করুন
+                        </button>
+                    </div>
+                </div>
+            `;
+ 
+            loanPopulateTopBar();
+        }
+ 
+        function loanHideMemberSections() {
+            ['loanMemberNomineeSection', 'loanGrantorSection', 'loanTermsSection'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.style.display = 'none';
+            });
+            const box = document.getElementById('loanMemberNomineeSection');
+            if (box) box.innerHTML = '';
+        }
+ 
+        function loanCopyMemberAddressToGrantor() {
+            if (!activeLoanMemberRecord) return;
+            const mem = activeLoanMemberRecord.member || {};
+            const addr = mem.address || activeLoanMemberRecord.address || '';
+            const el = document.getElementById('loanGrAddress');
+            if (el) el.value = addr;
+        }
+ 
+        async function searchMemberForLoanApplication() {
+            const rawQuery = (document.getElementById('loanMemberSearchInput').value || '').trim();
+            if (!rawQuery) {
+                alert('অনুগ্রহ করে সদস্যের অ্যাকাউন্ট নাম্বার অথবা এনআইডি লিখুন!');
+                return;
+            }
+            const query = loanBanglaDigitsToEnglish(rawQuery);
+ 
+            const allMembers = await refreshSomitiMembersCache(true);
+            const matched = allMembers.find(m => {
+                const acc = loanBanglaDigitsToEnglish(String(m.accNumber || m.id || '').trim());
+                const nid = loanBanglaDigitsToEnglish(String(m.nid || (m.member && m.member.nid) || '').trim());
+                return acc === query || nid === query;
+            });
+ 
+            if (!matched) {
+                activeLoanMemberRecord = null;
+                loanHideMemberSections();
+                alert('এই অ্যাকাউন্ট নাম্বার বা এনআইডিতে কোনো সদস্য পাওয়া যায়নি!');
+                return;
+            }
+ 
+            if (matched.status === 'Inactive') {
+                activeLoanMemberRecord = null;
+                loanHideMemberSections();
+                alert('এই সদস্য ইনঅ্যাক্টিভ');
+                return;
+            }
+ 
+            // একটি NID এ একটি লোন: আগে থেকে লোন থাকলে আগাম জানিয়ে দেয়
+            const mem = matched.member || {};
+            const key = loanNidKey(mem.nid || matched.nid, matched.accNumber || matched.id);
+            try {
+                const existing = await loanFindExistingForKey(key);
+                if (existing) {
+                    activeLoanMemberRecord = null;
+                    loanHideMemberSections();
+                    const statusText = LOAN_STATUS_LABELS[existing.status] || existing.status || '-';
+                    alert(`এই সদস্যের NID এ ইতিমধ্যে লোন আবেদন আছে (লোন নং: ${existing.loanNumber}, স্ট্যাটাস: ${statusText})। একটি NID এ একটি লোন আবেদন করা যাবে।`);
+                    return;
+                }
+            } catch (e) {
+                console.error(e);
+            }
+ 
+            activeLoanMemberRecord = matched;
+            const infoBox = document.getElementById('loanMemberNomineeSection');
+            infoBox.innerHTML = loanStepTitleHtml('১', 'সদস্য ও নমিনির তথ্য') + buildDepositMemberNomineeCardHtml(matched);
+            infoBox.style.display = 'block';
+            document.getElementById('loanGrantorSection').style.display = 'block';
+            document.getElementById('loanTermsSection').style.display = 'block';
+        }
+ 
+        function loanReadGrantor() {
+            const val = id => (document.getElementById(id)?.value || '').trim();
+            return {
+                name: val('loanGrName'),
+                fatherName: val('loanGrFather'),
+                nid: val('loanGrNid'),
+                mobile: val('loanGrMobile'),
+                occupation: val('loanGrOccupation'),
+                relation: val('loanGrRelation'),
+                address: val('loanGrAddress')
+            };
+        }
+ 
+        async function saveLoanApplication() {
+            if (isSavingLoanApplication) return;
+ 
+            if (!activeLoanMemberRecord) {
+                alert('প্রথমে একজন Active সদস্যের Acc Number বা NID দিয়ে সার্চ করুন!');
+                return;
+            }
+            if (activeLoanMemberRecord.status === 'Inactive') {
+                alert('এই সদস্য ইনঅ্যাক্টিভ');
+                return;
+            }
+ 
+            const mem = activeLoanMemberRecord.member || {};
+            const nom = activeLoanMemberRecord.nominee || {};
+            const memberAccNo = String(activeLoanMemberRecord.accNumber || activeLoanMemberRecord.id || '').trim();
+            const memberNid = String(mem.nid || activeLoanMemberRecord.nid || '').trim();
+ 
+            // গ্রান্টারের তথ্য যাচাই
+            const grantor = loanReadGrantor();
+            if (!grantor.name || !grantor.nid || !grantor.mobile || !grantor.address) {
+                alert('অনুগ্রহ করে গ্রান্টারের নাম, NID, মোবাইল নাম্বার ও ঠিকানা পূরণ করুন!');
+                return;
+            }
+            if (memberNid && loanBanglaDigitsToEnglish(grantor.nid) === loanBanglaDigitsToEnglish(memberNid)) {
+                alert('গ্রান্টারের NID সদস্যের NID এর সমান হতে পারবে না!');
+                return;
+            }
+ 
+            // ঋণের তথ্য যাচাই
+            const typeLabel = (document.getElementById('loanTypeSelect').value || '').trim();
+            const tenureLabel = (document.getElementById('loanTenureSelect').value || '').trim();
+            const amount = parseFloat(document.getElementById('loanAmountInput').value || '0') || 0;
+            const rateText = (document.getElementById('loanRateInput').value || '').trim();
+            const applicationDate = (document.getElementById('loanDate').value || '').trim() || loanTodayLocalIso();
+            const r = loanCompute(typeLabel, tenureLabel, applicationDate, amount, rateText);
+ 
+            if (!r.typeObj) {
+                alert('অনুগ্রহ করে ঋণের ধরন নির্বাচন করুন!');
+                return;
+            }
+            if (!r.tenureObj) {
+                alert('অনুগ্রহ করে মেয়াদ নির্বাচন করুন!');
+                return;
+            }
+            if (amount <= 0) {
+                alert('অনুগ্রহ করে ঋণের পরিমাণ লিখুন!');
+                return;
+            }
+            if (!rateText) {
+                alert('অনুগ্রহ করে সার্ভিস চার্জের হার লিখুন!');
+                return;
+            }
+            if (r.installments <= 0 || r.installmentAmount <= 0) {
+                alert('কিস্তির হিসাব করা যায়নি, ঋণের ধরন ও মেয়াদ আবার দেখুন!');
+                return;
+            }
+ 
+            const memberDisplayName = mem.name || activeLoanMemberRecord.name || '-';
+            const okToSave = confirm(
+                `লোন আবেদন সেভ করবেন?\n\n` +
+                `সদস্য: ${memberDisplayName} (Acc: ${memberAccNo})\n` +
+                `গ্রান্টার: ${grantor.name}\n` +
+                `ধরন: ${r.typeObj.label} | মেয়াদ: ${r.tenureObj.label}\n` +
+                `ঋণ: ${loanFormatMoney(r.principal)} | মোট: ${loanFormatMoney(r.totalPayable)}\n` +
+                `কিস্তি: ${r.installments} টি × ${loanFormatMoney(r.installmentAmount)}`
+            );
+            if (!okToSave) return;
+ 
+            isSavingLoanApplication = true;
+            const saveBtn = document.getElementById('saveLoanApplicationBtn');
+            const origText = saveBtn ? saveBtn.innerText : 'আবেদন সেভ করুন';
+            if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.innerText = 'সেভ হচ্ছে...';
+            }
+ 
+            try {
+                const userInfo = getActiveSomitiUserInfo();
+                const nidKey = loanNidKey(memberNid, memberAccNo);
+                const createdAtIso = new Date().toISOString();
+ 
+                // লোন নম্বর সেভের মুহূর্তে ট্রানজেকশনে নির্ধারিত হয় এবং একই NID এর দ্বিতীয় আবেদন আটকানো হয়
+                const loanNumber = await loanAllocateAndSave(nidKey, (loanNo) => ({
+                    loanNumber: loanNo,
+                    accNumber: memberAccNo,
+                    nid: memberNid,
+                    memberName: mem.name || activeLoanMemberRecord.name || '',
+                    nomineeName: nom.name || activeLoanMemberRecord.nomineeName || '',
+                    userId: userInfo.userId || '',
+                    userName: userInfo.userName || '',
+                    branch: userInfo.branch || '',
+                    status: 'Pending',
+                    date: applicationDate,
+                    loanType: r.typeObj.label,
+                    loanTypeKey: r.typeObj.key,
+                    loanTenure: r.tenureObj.label,
+                    tenureMonths: r.tenureObj.months,
+                    loanAmount: r.principal,
+                    serviceChargeRate: rateText,
+                    serviceChargePercent: r.rate,
+                    serviceChargeAmount: r.serviceCharge,
+                    totalPayable: r.totalPayable,
+                    totalInstallments: r.installments,
+                    installmentAmount: r.installmentAmount,
+                    maturityDate: r.maturityIso,
+                    grantor: grantor,
+                    member: mem,
+                    nominee: nom,
+                    createdAt: createdAtIso
+                }));
+ 
+                alert(`লোন আবেদন সফলভাবে সেভ হয়েছে! লোন নং: ${loanNumber}`);
+                clearLoanApplicationModule();
+            } catch (e) {
+                console.error(e);
+                if (e && e.message === 'LOAN_EXISTS') {
+                    const statusText = LOAN_STATUS_LABELS[e.loanStatus] || e.loanStatus || '-';
+                    alert(`এই NID এ ইতিমধ্যে লোন আবেদন আছে (লোন নং: ${e.loanNumber}, স্ট্যাটাস: ${statusText})। একটি NID এ একটি লোন আবেদন করা যাবে।`);
+                } else {
+                    alert('লোন আবেদন সেভ করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+                }
+            } finally {
+                isSavingLoanApplication = false;
+                if (saveBtn) {
+                    saveBtn.disabled = false;
+                    saveBtn.innerText = origText;
+                }
+            }
+        }
+ 
+        function clearLoanApplicationModule() {
+            activeLoanMemberRecord = null;
+            const clearValue = id => {
+                const el = document.getElementById(id);
+                if (el) el.value = '';
+            };
+            ['loanMemberSearchInput', 'loanGrName', 'loanGrFather', 'loanGrNid', 'loanGrMobile',
+             'loanGrOccupation', 'loanGrRelation', 'loanGrAddress', 'loanAmountInput', 'loanRateInput'].forEach(clearValue);
+ 
+            ['loanTypeSelect', 'loanTenureSelect'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.selectedIndex = 0;
+            });
+ 
+            loanHideMemberSections();
+            loanPopulateTopBar();
         }
 
         // =========================================================================
