@@ -1748,7 +1748,7 @@
             document.getElementById('setupUserRole').value = '';
             document.getElementById('setupUserStatus').selectedIndex = 0;
         }
-        // =========================================================================
+       // =========================================================================
         // সদস্য ব্যবস্থাপনা: নতুন রেজিস্ট্রেশন (Member-1)
         // =========================================================================
         let isSavingMemberRegistration = false;
@@ -1761,40 +1761,45 @@
             return { userId, userName, branch };
         }
 
-        function readAdmissionPhotoAsBase64(file) {
+        function readAdmissionPhotoAsBase64(file, maxSize = 480, quality = 0.55) {
             return new Promise((resolve, reject) => {
                 if (!file) return resolve('');
                 const reader = new FileReader();
-                reader.onload = () => resolve(reader.result);
+                reader.onload = (e) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        let { width, height } = img;
+                        if (width > maxSize || height > maxSize) {
+                            if (width >= height) {
+                                height = Math.round((height * maxSize) / width);
+                                width = maxSize;
+                            } else {
+                                width = Math.round((width * maxSize) / height);
+                                height = maxSize;
+                            }
+                        }
+
+                        const canvas = document.createElement('canvas');
+                        canvas.width = width;
+                        canvas.height = height;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0, width, height);
+
+                        // সাইজ একদম কম রাখতে JPEG কম কোয়ালিটিতে রূপান্তর
+                        const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
+                        resolve(compressedDataUrl);
+                    };
+                    img.onerror = reject;
+                    img.src = e.target.result;
+                };
                 reader.onerror = reject;
                 reader.readAsDataURL(file);
             });
         }
 
-        async function generateNextNumericMemberAccNo() {
-            let maxAcc = 100000;
-            try {
-                const snap = await window.getDocs(window.collection(window.db, "members"));
-                snap.forEach(docSnap => {
-                    const data = docSnap.data() || {};
-                    const digitsOnly = String(data.accNumber || docSnap.id || '').replace(/\D/g, '');
-                    if (digitsOnly) {
-                        const num = parseInt(digitsOnly, 10);
-                        if (!Number.isNaN(num) && num > maxAcc) {
-                            maxAcc = num;
-                        }
-                    }
-                });
-            } catch (e) {
-                console.error(e);
-            }
-            return String(maxAcc + 1);
-        }
-
         async function populateMemberAutoFields() {
             const userInfo = getActiveSomitiUserInfo();
             const todayStr = new Date().toISOString().split('T')[0];
-            const nextAcc = await generateNextNumericMemberAccNo();
 
             const elUserId = document.getElementById('admUserId');
             const elDate = document.getElementById('admDate');
@@ -1805,7 +1810,7 @@
             if (elUserId) elUserId.value = userInfo.userId;
             if (elDate) elDate.value = todayStr;
             if (elUserName) elUserName.value = userInfo.userName;
-            if (elAccNo) elAccNo.value = nextAcc;
+            if (elAccNo) elAccNo.value = 'সেভ হওয়ার পরে অ্যাকাউন্ট নাম্বার পাবেন';
             if (elBranch) elBranch.value = userInfo.branch;
         }
 
@@ -1821,7 +1826,7 @@
                         <!-- স্বয়ংক্রিয় তথ্য -->
                         <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
                             <h4 style="margin: 0 0 14px; color: #1e3c72;">অফিস ও অ্যাকাউন্ট তথ্য</h4>
-                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px;">
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
                                 <div>
                                     <label style="display:block; font-weight:bold; margin-bottom:5px;">User ID:</label>
                                     <input type="text" id="admUserId" readonly style="width:100%; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
@@ -1836,7 +1841,7 @@
                                 </div>
                                 <div>
                                     <label style="display:block; font-weight:bold; margin-bottom:5px;">Acc Number:</label>
-                                    <input type="text" id="admAccNumber" readonly style="width:100%; padding:10px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
+                                    <input type="text" id="admAccNumber" readonly value="সেভ হওয়ার পরে অ্যাকাউন্ট নাম্বার পাবেন" style="width:100%; padding:10px; border:1px solid #90caf9; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold;">
                                 </div>
                                 <div>
                                     <label style="display:block; font-weight:bold; margin-bottom:5px;">Branch:</label>
@@ -1968,10 +1973,10 @@
                         <!-- অঙ্গীকারনামা -->
                         <div style="background: #ffffff; padding: 18px; border-radius: 10px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
                             <h4 style="margin: 0 0 10px; color: #1e3c72;">সদস্যের অঙ্গীকারনামা</h4>
-                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি সেচ্ছায় এই প্রতিষ্ঠানের সদস্য পদ গ্রহন করছি। আমি এই মর্মে অঙ্গীকার করছি যে, আমি এই প্রতিষ্ঠানের সকল নিয়ম-কানুন মেনে চলতে সম্মতি আছি এবং প্রদত্ত সকল তথ্য সঠিক বলে ঘোষনা করছি।</p>
+                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি সেচ্ছায় এই প্রতিষ্ঠানের সদস্য পদ গ্রহন করছি। আমি এই মর্মে অঙ্গীকার করছি যে, আমি এই প্রতিষ্ঠানের সকল নিয়ম-কানুন মেনে চলতে সম্মতি আছি এবং প্রদত্ত সকল তথ্য সঠিক বলে ঘোষনা করছি।</p>
 
                             <h4 style="margin: 0 0 10px; color: #1e3c72;">নমিনির অঙ্গীকারনামা</h4>
-                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি ঘোষনা করছি আমার জানা মতে উক্ত ব্যক্তি একজন চরিত্রবান এবং ভাল মানুষ এবং সে প্রতিষ্ঠানে সকল নিয়ম-কানুন মেনে চলবে ও দায়বদ্ধ থাকবে।</p>
+                            <p style="margin: 0 0 14px; line-height: 1.6;">আমি ঘোষনা করছি আমার জানা মতে উক্ত ব্যক্তি একজন চরিত্রবান এবং ভাল মানুষ এবং সে প্রতিষ্ঠানে সকল নিয়ম-কানুন মেনে চলবে ও দায়বদ্ধ থাকবে।</p>
 
                             <label style="display:flex; align-items:center; gap:8px; font-weight:bold; cursor:pointer;">
                                 <input type="checkbox" id="admDeclarationCheck" required>
@@ -2055,17 +2060,15 @@
                     return;
                 }
 
-                const accNumber = (await generateNextNumericMemberAccNo()).replace(/\D/g, '');
                 const [memPhotoBase64, nomPhotoBase64] = await Promise.all([
-                    readAdmissionPhotoAsBase64(document.getElementById('admMemPhoto').files[0]),
-                    readAdmissionPhotoAsBase64(document.getElementById('admNomPhoto').files[0])
+                    readAdmissionPhotoAsBase64(document.getElementById('admMemPhoto').files[0], 480, 0.55),
+                    readAdmissionPhotoAsBase64(document.getElementById('admNomPhoto').files[0], 480, 0.55)
                 ]);
 
-                const memberData = {
+                const baseMemberData = {
                     userId: document.getElementById('admUserId').value.trim(),
                     date: document.getElementById('admDate').value.trim(),
                     userName: document.getElementById('admUserName').value.trim(),
-                    accNumber: accNumber,
                     branch: document.getElementById('admBranch').value.trim(),
 
                     member: {
@@ -2106,10 +2109,52 @@
                     createdAt: new Date().toISOString()
                 };
 
-                await window.setDoc(window.doc(window.db, "members", accNumber), memberData);
+                const counterRef = window.doc(window.db, "counters", "members");
+
+                const allocatedAccNumber = await window.runTransaction(window.db, async (transaction) => {
+                    const counterSnap = await transaction.get(counterRef);
+                    let currentLast = 100000;
+                    if (counterSnap.exists()) {
+                        const val = parseInt(String(counterSnap.data().lastAccNumber || 100000).replace(/\D/g, ''), 10);
+                        if (!Number.isNaN(val) && val > currentLast) {
+                            currentLast = val;
+                        }
+                    }
+
+                    let nextNum = currentLast + 1;
+                    let candidateAcc = String(nextNum);
+                    let memberDocRef = window.doc(window.db, "members", candidateAcc);
+                    let existingDocSnap = await transaction.get(memberDocRef);
+
+                    // কোনো কারণে আইডি আগে থেকে থাকলে পরবর্তী নম্বর খুঁজে নেওয়া
+                    let guard = 0;
+                    while (existingDocSnap.exists() && guard < 100) {
+                        nextNum += 1;
+                        candidateAcc = String(nextNum);
+                        memberDocRef = window.doc(window.db, "members", candidateAcc);
+                        existingDocSnap = await transaction.get(memberDocRef);
+                        guard += 1;
+                    }
+
+                    if (existingDocSnap.exists()) {
+                        throw new Error('UNIQUE_ACC_FAILED');
+                    }
+
+                    transaction.set(counterRef, { lastAccNumber: nextNum }, { merge: true });
+                    transaction.set(memberDocRef, {
+                        ...baseMemberData,
+                        accNumber: candidateAcc
+                    });
+
+                    return candidateAcc;
+                });
+
+                const elAccNo = document.getElementById('admAccNumber');
+                if (elAccNo) elAccNo.value = allocatedAccNumber;
+
                 await refreshSomitiMembersCache(true);
 
-                alert(`সদস্য রেজিস্ট্রেশন সফল হয়েছে! অ্যাকাউন্ট নম্বর: ${accNumber}`);
+                alert(`সদস্য রেজিস্ট্রেশন সফল হয়েছে!\nঅ্যাকাউন্ট নম্বর: ${allocatedAccNumber}`);
                 await clearClientAdmissionForm();
             } catch (e) {
                 console.error(e);
