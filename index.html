@@ -615,6 +615,8 @@
                 await renderSavingsSearchUpdateUI(formArea);
              } else if (moduleKey === 'Loan-1') {
                 await renderLoanApplicationUI(formArea);
+             } else if (moduleKey === 'Loan-2') {
+                await renderLoanApprovalUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -7876,6 +7878,850 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
  
             loanHideMemberSections();
             loanPopulateTopBar();
+        }
+        // =========================================================================
+        // লোন ব্যবস্থাপনা: লোন অনুমোদন (Loan-2)
+        // নির্ভরতা: Loan-1 এর কোড (loanCompute, LOAN_TYPE_LIST, LOAN_TENURE_LIST, loanFormatMoney ...)
+        // =========================================================================
+        let loanAprAll = [];          // ইউজারের ব্রাঞ্চের সব আবেদন
+        let loanAprList = [];         // এখন তালিকায় যেগুলো দেখানো হচ্ছে (সার্চ/রিফ্রেশ অনুযায়ী)
+        let loanAprSelected = null;   // নির্বাচিত আবেদন
+        let isLoanAprBusy = false;
+ 
+        const LOAN_APR_DELETABLE_STATUSES = ['Pending', 'Approved'];
+ 
+        function loanAprEsc(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+ 
+        function loanAprNo(rec) {
+            return String((rec && (rec.loanNumber || rec.id)) || '').trim();
+        }
+ 
+        function loanAprVersion(rec) {
+            return String((rec && (rec.updatedAt || rec.createdAt)) || '');
+        }
+ 
+        // ---------- ব্রাঞ্চ ভিত্তিক সীমা ----------
+        // এডমিন সব ব্রাঞ্চ দেখে; অন্য ইউজার শুধু নিজের ব্রাঞ্চ
+        function loanAprGetScope() {
+            const u = getActiveSomitiUserInfo();
+            return {
+                isAdmin: u.userId === 'admin',
+                branch: String(u.branch || '').trim(),
+                userId: u.userId || '',
+                userName: u.userName || ''
+            };
+        }
+ 
+        function loanAprInScope(rec, scope) {
+            if (scope.isAdmin) return true;
+            return !!scope.branch && String((rec && rec.branch) || '').trim() === scope.branch;
+        }
+ 
+        // ---------- সার্চ ----------
+        function loanAprParseDateToken(token) {
+            const t = loanBanglaDigitsToEnglish(token);
+            let y, mo, d;
+            let m = t.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/);
+            if (m) {
+                y = +m[1]; mo = +m[2]; d = +m[3];
+            } else {
+                m = t.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})$/);
+                if (!m) return '';
+                d = +m[1]; mo = +m[2]; y = +m[3];
+            }
+            if (mo < 1 || mo > 12 || d < 1) return '';
+            const lastDay = new Date(y, mo, 0).getDate();
+            if (d > lastDay) return '';
+            return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        }
+ 
+        // এক বা একাধিক Acc নং / NID / লোন নং অথবা যেকোনো তারিখ (কমা বা স্পেস দিয়ে আলাদা)
+        function loanAprFilterRecords(records, query) {
+            const tokens = Array.from(new Set(
+                loanBanglaDigitsToEnglish(query).split(/[\s,;،।]+/).map(t => t.trim()).filter(Boolean)
+            ));
+            const matchedMap = new Map();
+            const notFound = [];
+ 
+            tokens.forEach(tok => {
+                const dateIso = loanAprParseDateToken(tok);
+                let found = false;
+                records.forEach(rec => {
+                    let hit = false;
+                    if (dateIso) {
+                        hit = String(rec.date || '') === dateIso;
+                    } else {
+                        const no = loanAprNo(rec);
+                        const acc = loanBanglaDigitsToEnglish(String(rec.accNumber || '').trim());
+                        const nid = loanBanglaDigitsToEnglish(String(rec.nid || (rec.member && rec.member.nid) || '').trim());
+                        hit = (no === tok || acc === tok || nid === tok);
+                    }
+                    if (hit) {
+                        matchedMap.set(loanAprNo(rec), rec);
+                        found = true;
+                    }
+                });
+                if (!found) notFound.push(dateIso ? loanFormatDateDisplay(dateIso) : tok);
+            });
+ 
+            const matched = Array.from(matchedMap.values()).sort((a, b) => {
+                const da = String(a.date || '');
+                const db = String(b.date || '');
+                if (da !== db) return da < db ? 1 : -1;
+                return (parseInt(loanAprNo(b), 10) || 0) - (parseInt(loanAprNo(a), 10) || 0);
+            });
+            return { matched, notFound };
+        }
+ 
+        async function loanAprLoadAll() {
+            const scope = loanAprGetScope();
+            if (!scope.isAdmin && !scope.branch) {
+                loanAprAll = [];
+                return false;
+            }
+            const snap = await window.getDocs(window.collection(window.db, "loans"));
+            const arr = [];
+            snap.forEach(d => {
+                const data = Object.assign({ id: d.id }, d.data());
+                if (loanAprInScope(data, scope)) arr.push(data);
+            });
+            arr.sort((a, b) => {
+                const da = String(a.date || '');
+                const db = String(b.date || '');
+                if (da !== db) return da < db ? 1 : -1;
+                return (parseInt(loanAprNo(b), 10) || 0) - (parseInt(loanAprNo(a), 10) || 0);
+            });
+            loanAprAll = arr;
+            return true;
+        }
+ 
+        // ---------- ডাটাবেজ লেনদেন (সবগুলো ট্রানজেকশনে, তাই একসাথে অনেক ইউজারেও নিরাপদ) ----------
+        // সম্পাদনা/অনুমোদন: শুধু অপেক্ষমাণ (Pending) আবেদন, নিজের ব্রাঞ্চের, এবং অন্য কেউ ইতিমধ্যে বদলায়নি এমন হলে
+        async function loanAprUpdateTx(loanNo, fields, loadedVersion, scope) {
+            const ref = window.doc(window.db, "loans", loanNo);
+            await window.runTransaction(window.db, async (tx) => {
+                const snap = await tx.get(ref);
+                if (!snap.exists()) throw new Error('LOAN_MISSING');
+                const data = snap.data() || {};
+                if (!loanAprInScope(data, scope)) throw new Error('LOAN_BRANCH');
+                if ((data.status || '') !== 'Pending') {
+                    const err = new Error('LOAN_STATUS');
+                    err.loanStatus = data.status || '';
+                    throw err;
+                }
+                if (loanAprVersion(data) !== loadedVersion) throw new Error('LOAN_CONFLICT');
+                tx.update(ref, fields);
+            });
+        }
+ 
+        // ডিলিট: আগে একটি লগ কালেকশনে (loan_deleted_log) পুরো কপি রাখা হয়, তারপর মুছে যায়
+        async function loanAprDeleteTx(loanNo, loadedVersion, scope, actor) {
+            const ref = window.doc(window.db, "loans", loanNo);
+            await window.runTransaction(window.db, async (tx) => {
+                const snap = await tx.get(ref);
+                if (!snap.exists()) throw new Error('LOAN_MISSING');
+                const data = snap.data() || {};
+                if (!loanAprInScope(data, scope)) throw new Error('LOAN_BRANCH');
+                if (!LOAN_APR_DELETABLE_STATUSES.includes(data.status || '')) {
+                    const err = new Error('LOAN_STATUS');
+                    err.loanStatus = data.status || '';
+                    throw err;
+                }
+                if (loanAprVersion(data) !== loadedVersion) throw new Error('LOAN_CONFLICT');
+ 
+                const nidKey = loanNidKey(data.nid, data.accNumber);
+                const lockRef = window.doc(window.db, "loan_nid_index", nidKey);
+                const lockSnap = await tx.get(lockRef);
+ 
+                const nowIso = new Date().toISOString();
+                const logRef = window.doc(window.db, "loan_deleted_log", `${loanNo}_${Date.now()}`);
+                tx.set(logRef, Object.assign({}, data, {
+                    deletedAt: nowIso,
+                    deletedByUserId: actor.userId || '',
+                    deletedByUserName: actor.userName || '',
+                    deletedByBranch: actor.branch || ''
+                }));
+                tx.delete(ref);
+                // এই NID এর লক এই লোনের হলে মুছে দেয়, যাতে নতুন আবেদন করা যায়
+                if (lockSnap.exists() && String((lockSnap.data() || {}).loanNumber || '') === loanNo) {
+                    tx.delete(lockRef);
+                }
+            });
+        }
+ 
+        function loanAprErrorMessage(e) {
+            const msg = e && e.message;
+            if (msg === 'LOAN_CONFLICT') return 'এই আবেদনটি ইতিমধ্যে অন্য কোনো ইউজার বদলে ফেলেছেন। অনুগ্রহ করে রিফ্রেশ করে আবার চেষ্টা করুন।';
+            if (msg === 'LOAN_MISSING') return 'এই আবেদনটি আর পাওয়া যাচ্ছে না (হয়তো ডিলিট হয়ে গেছে)। রিফ্রেশ করুন।';
+            if (msg === 'LOAN_BRANCH') return 'এই আবেদনটি আপনার ব্রাঞ্চের নয়!';
+            if (msg === 'LOAN_STATUS') {
+                const st = LOAN_STATUS_LABELS[e.loanStatus] || e.loanStatus || '-';
+                return `এই আবেদনের বর্তমান স্ট্যাটাস "${st}", তাই এই কাজটি করা যাবে না। রিফ্রেশ করে দেখুন।`;
+            }
+            return 'কাজটি সম্পন্ন করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + (msg || '');
+        }
+ 
+        // ---------- ছোট সহায়ক UI ----------
+        function loanAprStatusBadge(status) {
+            const label = LOAN_STATUS_LABELS[status] || status || '-';
+            let style = 'background:#e2e8f0; color:#334155;';
+            if (status === 'Pending') style = 'background:#fef3c7; color:#92400e;';
+            else if (status === 'Approved') style = 'background:#dcfce7; color:#15803d;';
+            else if (status === 'Rejected') style = 'background:#fee2e2; color:#b91c1c;';
+            return `<span style="${style} padding:3px 10px; border-radius:12px; font-size:12px; font-weight:bold; white-space:nowrap;">${loanAprEsc(label)}</span>`;
+        }
+ 
+        function loanAprField(id, label, opts) {
+            const o = opts || {};
+            const tone = o.tone === 'green'
+                ? 'border:1px solid #86efac; background:#dcfce7; color:#15803d;'
+                : (o.readonly ? 'border:1px solid #cbd5e1; background:#eef2f6;' : 'border:1px solid #cbd5e1; background:white;');
+            return `
+                <div>
+                    <label ${o.labelId ? `id="${o.labelId}"` : ''} for="${id}" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="${o.type || 'text'}" id="${id}" ${o.readonly ? 'readonly' : ''} ${o.attrs || ''} style="width:100%; padding:10px 12px; ${tone} border-radius:8px; box-sizing:border-box; font-weight:bold;">
+                </div>`;
+        }
+ 
+        function loanAprStatCard(title, value, sub, color) {
+            return `
+                <div style="background:white; border:1px solid #e2e8f0; border-top:4px solid ${color}; border-radius:10px; padding:12px 14px; box-shadow:0 2px 8px rgba(0,0,0,0.04);">
+                    <div style="font-size:12px; color:#64748b; font-weight:bold; margin-bottom:6px;">${title}</div>
+                    <div style="font-size:19px; font-weight:bold; color:#0f172a;">${value}</div>
+                    <div style="font-size:12px; color:#64748b; margin-top:4px;">${sub}</div>
+                </div>`;
+        }
+ 
+        function loanAprSum(list) {
+            return list.reduce((s, r) => s + (Number(r.loanAmount) || 0), 0);
+        }
+ 
+        // ---------- উপরের মোট টাকার বক্স ----------
+        function loanAprRenderTotals() {
+            const box = document.getElementById('loanAprTotalsBox');
+            if (!box) return;
+            const scope = loanAprGetScope();
+            const pending = loanAprAll.filter(r => (r.status || '') === 'Pending');
+            const approved = loanAprAll.filter(r => (r.status || '') !== 'Pending');
+            const shown = loanAprGetDisplayList();
+ 
+            let selectedCard = loanAprStatCard('নির্বাচিত লোনার', 'কেউ নির্বাচিত নয়', 'তালিকা থেকে "নির্বাচন" চাপুন', '#94a3b8');
+            if (loanAprSelected) {
+                const s = loanAprSelected;
+                const second = s.isInterestOnly
+                    ? `প্রতি মাসে সার্ভিস চার্জ: ${loanFormatMoney(s.monthlyServiceCharge || s.installmentAmount)}`
+                    : `মোট পরিশোধযোগ্য: ${loanFormatMoney(s.totalPayable)}`;
+                selectedCard = loanAprStatCard(
+                    `নির্বাচিত লোনার: ${loanAprEsc(s.memberName || '-')}`,
+                    loanFormatMoney(s.loanAmount),
+                    loanAprEsc(second),
+                    '#7c3aed'
+                );
+            }
+ 
+            box.innerHTML =
+                loanAprStatCard('ব্রাঞ্চ', loanAprEsc(scope.isAdmin ? 'সকল ব্রাঞ্চ' : (scope.branch || '-')), `মোট আবেদন: ${loanAprAll.length} টি`, '#1e3c72') +
+                loanAprStatCard('ব্রাঞ্চের মোট আবেদনকৃত ঋণ', loanFormatMoney(loanAprSum(loanAprAll)), `${loanAprAll.length} টি আবেদন`, '#0284c7') +
+                loanAprStatCard('অনুমোদনের অপেক্ষায়', loanFormatMoney(loanAprSum(pending)), `${pending.length} টি আবেদন`, '#d97706') +
+                loanAprStatCard('অনুমোদিত', loanFormatMoney(loanAprSum(approved)), `${approved.length} টি আবেদন`, '#16a34a') +
+                loanAprStatCard('এই তালিকার মোট', loanFormatMoney(loanAprSum(shown)), `${shown.length} টি আবেদন`, '#0f766e') +
+                selectedCard;
+        }
+ 
+        function loanAprGetDisplayList() {
+            const filter = (document.getElementById('loanAprStatusFilter')?.value || '').trim();
+            if (!filter) return loanAprList;
+            if (filter === 'Pending') return loanAprList.filter(r => (r.status || '') === 'Pending');
+            return loanAprList.filter(r => (r.status || '') !== 'Pending');
+        }
+ 
+        // ---------- মূল UI ----------
+        async function renderLoanApprovalUI(container) {
+            loanAprAll = [];
+            loanAprList = [];
+            loanAprSelected = null;
+ 
+            const typeOptionsHtml = LOAN_TYPE_LIST.map(t => `<option value="${t.label}">${t.label}</option>`).join('');
+            const tenureOptionsHtml = LOAN_TENURE_LIST.map(t => `<option value="${t.label}">${t.label}</option>`).join('');
+ 
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <!-- মডিউল হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">লোন ব্যবস্থাপনা — লোন অনুমোদন</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">শুধু আপনার ব্রাঞ্চের লোন আবেদন দেখা, এডিট, অনুমোদন (গ্রান্ট) ও ডিলিট করা যাবে</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">LOAN APPROVAL</span>
+                    </div>
+ 
+                    <!-- অনুমোদনকারী ইউজারের তথ্য -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 18px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">অনুমোদনকারী ইউজারের তথ্য</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px;">
+                            ${loanAprField('loanAprUserId', 'ইউজার আইডি:', { readonly: true })}
+                            ${loanAprField('loanAprUserName', 'ইউজার নাম:', { readonly: true })}
+                            ${loanAprField('loanAprUserBranch', 'ব্রাঞ্চ:', { readonly: true })}
+                            ${loanAprField('loanAprRunDate', 'তারিখ (রানিং ডেট):', { readonly: true, type: 'date' })}
+                        </div>
+                    </div>
+ 
+                    <!-- উপরের মোট টাকার বক্স -->
+                    <div id="loanAprTotalsBox" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px;"></div>
+ 
+                    <!-- সার্চ বার -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 18px;">
+                        <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                            <input type="text" id="loanAprSearchInput" placeholder="Acc নং / NID / লোন নং (একাধিক হলে কমা দিন) অথবা তারিখ (যেমন 06-12-2026)" style="flex: 1; min-width: 260px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                            <input type="date" id="loanAprDatePick" onchange="loanAprSearchByPickedDate()" title="তারিখ বেছে নিন" style="padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: white;">
+                            <button type="button" onclick="loanAprSearch()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">সার্চ</button>
+                            <button type="button" onclick="loanAprRefresh()" id="loanAprRefreshBtn" style="padding: 11px 20px; background: #0284c7; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">রিফ্রেশ</button>
+                            <button type="button" onclick="loanAprClear()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">ক্লিয়ার</button>
+                        </div>
+                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px;">
+                            <label for="loanAprStatusFilter" style="font-weight: bold; color: #1e3c72; font-size: 13px;">স্ট্যাটাস ফিল্টার:</label>
+                            <select id="loanAprStatusFilter" onchange="loanAprRenderTable(); loanAprRenderTotals();" style="padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-weight: bold;">
+                                <option value="">সব</option>
+                                <option value="Pending">অনুমোদনের অপেক্ষায়</option>
+                                <option value="Approved">অনুমোদিত</option>
+                            </select>
+                            <span id="loanAprCountBadge" style="background: #e0f2fe; color: #0369a1; padding: 4px 12px; border-radius: 16px; font-size: 12px; font-weight: bold;">দেখানো হচ্ছে: 0</span>
+                        </div>
+                    </div>
+ 
+                    <!-- আবেদনের তালিকা -->
+                    <div style="background: #ffffff; padding: 16px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 22px;">
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 1300px; border-collapse: collapse; font-size: 13px;">
+                                <thead>
+                                    <tr>
+                                        <th>লোন নং</th>
+                                        <th>আবেদনের তারিখ</th>
+                                        <th>সদস্য Acc নং</th>
+                                        <th>NID</th>
+                                        <th>সদস্যের নাম</th>
+                                        <th>ধরন</th>
+                                        <th>মেয়াদ</th>
+                                        <th>ঋণের পরিমাণ</th>
+                                        <th>মোট / মাসিক চার্জ</th>
+                                        <th>কিস্তি</th>
+                                        <th>ব্রাঞ্চ</th>
+                                        <th>স্ট্যাটাস</th>
+                                        <th>অ্যাকশন</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="loanAprTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+ 
+                    <!-- নির্বাচিত আবেদনের বিস্তারিত ও এডিট -->
+                    <div id="loanAprDetailSection" style="display: none;">
+                        <div id="loanAprMemberCard" style="margin-bottom: 20px;"></div>
+ 
+                        <!-- গ্রান্টার -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 16px;">গ্রান্টারের তথ্য</h4>
+                            <div style="display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start;">
+                                <div id="loanAprGrPhoto" style="min-width: 100px;"></div>
+                                <div style="flex: 1; min-width: 260px; display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px;">
+                                    ${loanAprField('loanAprGrName', 'নাম:')}
+                                    ${loanAprField('loanAprGrFather', 'পিতা / স্বামীর নাম:')}
+                                    ${loanAprField('loanAprGrNid', 'NID:')}
+                                    ${loanAprField('loanAprGrMobile', 'মোবাইল:')}
+                                    ${loanAprField('loanAprGrOccupation', 'পেশা:')}
+                                    ${loanAprField('loanAprGrRelation', 'সদস্যের সাথে সম্পর্ক:')}
+                                </div>
+                            </div>
+                            <div style="margin-top: 12px;">
+                                <label for="loanAprGrAddress" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ঠিকানা:</label>
+                                <textarea id="loanAprGrAddress" rows="2" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold; font-family:inherit;"></textarea>
+                            </div>
+                        </div>
+ 
+                        <!-- ঋণের তথ্য (এডিটযোগ্য) -->
+                        <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 2px solid #1e3c72; margin-bottom: 20px; box-shadow: 0 6px 18px rgba(0,0,0,0.05);">
+                            <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 16px;">ঋণের তথ্য <span id="loanAprEditHint" style="font-size:12px; color:#64748b; font-weight:normal;"></span></h4>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
+                                ${loanAprField('loanAprLoanNo', 'লোন নং:', { readonly: true })}
+                                ${loanAprField('loanAprAppDate', 'আবেদনের তারিখ:', { readonly: true })}
+                                <div>
+                                    <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">স্ট্যাটাস:</label>
+                                    <div id="loanAprStatusView" style="padding: 8px 0;"></div>
+                                </div>
+                                ${loanAprField('loanAprAppliedBy', 'আবেদনকারী ইউজার:', { readonly: true })}
+ 
+                                <div>
+                                    <label for="loanAprType" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ঋণের ধরন:</label>
+                                    <select id="loanAprType" onchange="loanAprRecalc()" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                        <option value="">ধরন নির্বাচন করুন...</option>
+                                        ${typeOptionsHtml}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label id="loanAprLblTenure" for="loanAprTenure" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ:</label>
+                                    <select id="loanAprTenure" onchange="loanAprRecalc()" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                                        <option value="">মেয়াদ নির্বাচন করুন...</option>
+                                        ${tenureOptionsHtml}
+                                    </select>
+                                </div>
+                                ${loanAprField('loanAprAmount', 'ঋণের পরিমাণ (টাকা):', { type: 'number', attrs: 'min="0" step="any" oninput="loanAprRecalc()"' })}
+                                ${loanAprField('loanAprRate', 'সার্ভিস চার্জ হার (%):', { labelId: 'loanAprLblRate', attrs: 'oninput="loanAprRecalc()"' })}
+                                ${loanAprField('loanAprCharge', 'সার্ভিস চার্জের পরিমাণ:', { readonly: true, labelId: 'loanAprLblCharge' })}
+                                ${loanAprField('loanAprTotal', 'মূল টাকা ও সার্ভিস চার্জসহ মোট:', { readonly: true, tone: 'green' })}
+                                ${loanAprField('loanAprCount', 'কিস্তির সংখ্যা:', { readonly: true })}
+                                ${loanAprField('loanAprEach', 'প্রতি কিস্তির পরিমাণ:', { readonly: true, tone: 'green', labelId: 'loanAprLblEach' })}
+                                ${loanAprField('loanAprMaturity', 'মেয়াদ শেষের তারিখ (আনুমানিক):', { readonly: true })}
+                            </div>
+                            <div id="loanAprSummary" style="margin-top: 16px; padding: 12px 16px; background: #f0f9ff; border: 1px solid #bae6fd; border-left: 5px solid #0284c7; border-radius: 8px; font-size: 14px; color: #0c4a6e; line-height: 1.6;"></div>
+                        </div>
+ 
+                        <!-- অ্যাকশন বাটন -->
+                        <div style="display: flex; justify-content: flex-end; gap: 12px; flex-wrap: wrap;">
+                            <button type="button" id="loanAprBtnDelete" onclick="loanAprDelete(loanAprNo(loanAprSelected))" style="padding: 12px 22px; background: #dc2626; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">আবেদন ডিলিট</button>
+                            <button type="button" onclick="loanAprCloseDetail()" style="padding: 12px 22px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">বন্ধ করুন</button>
+                            <button type="button" id="loanAprBtnSave" onclick="loanAprSaveChanges(false)" style="padding: 12px 22px; background: #0284c7; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">পরিবর্তন সেভ করুন</button>
+                            <button type="button" id="loanAprBtnGrant" onclick="loanAprSaveChanges(true)" style="padding: 12px 30px; background: #28a745; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 16px;">আবেদন গ্রান্টেড</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+ 
+            const u = getActiveSomitiUserInfo();
+            document.getElementById('loanAprUserId').value = u.userId;
+            document.getElementById('loanAprUserName').value = u.userName;
+            document.getElementById('loanAprUserBranch').value = u.userId === 'admin' ? 'সকল ব্রাঞ্চ' : u.branch;
+            document.getElementById('loanAprRunDate').value = loanTodayLocalIso();
+ 
+            loanAprRenderTotals();
+            loanAprRenderTable();
+            await loanAprRefresh(true);
+        }
+ 
+        function loanAprRenderTable() {
+            const tbody = document.getElementById('loanAprTableBody');
+            const badge = document.getElementById('loanAprCountBadge');
+            if (!tbody) return;
+            const list = loanAprGetDisplayList();
+            if (badge) badge.innerText = `দেখানো হচ্ছে: ${list.length}`;
+ 
+            if (list.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="13" style="padding: 18px; text-align: center; color: #64748b;">কোনো লোন আবেদন নেই। রিফ্রেশ চাপুন অথবা সার্চ করুন।</td></tr>`;
+                return;
+            }
+ 
+            const activeNo = loanAprSelected ? loanAprNo(loanAprSelected) : '';
+            let html = '';
+            list.forEach(r => {
+                const no = loanAprNo(r);
+                const deletable = LOAN_APR_DELETABLE_STATUSES.includes(r.status || '');
+                const secondCol = r.isInterestOnly
+                    ? `${loanFormatMoney(r.monthlyServiceCharge || r.installmentAmount)} /মাস`
+                    : loanFormatMoney(r.totalPayable);
+                const instCol = r.isInterestOnly ? '-' : `${r.totalInstallments || 0} টি × ${loanFormatMoney(r.installmentAmount)}`;
+                html += `
+                    <tr style="${no === activeNo ? 'background-color: #fff8db;' : ''}">
+                        <td style="font-weight:bold; color:#1e3c72;">${loanAprEsc(no)}</td>
+                        <td>${loanAprEsc(loanFormatDateDisplay(r.date)) || '-'}</td>
+                        <td style="font-weight:bold;">${loanAprEsc(r.accNumber) || '-'}</td>
+                        <td>${loanAprEsc(r.nid) || '-'}</td>
+                        <td style="font-weight:bold;">${loanAprEsc(r.memberName) || '-'}</td>
+                        <td>${loanAprEsc(r.loanType) || '-'}</td>
+                        <td>${loanAprEsc(r.loanTenure) || '-'}</td>
+                        <td style="font-weight:bold;">${loanFormatMoney(r.loanAmount)}</td>
+                        <td>${loanAprEsc(secondCol)}</td>
+                        <td>${loanAprEsc(instCol)}</td>
+                        <td>${loanAprEsc(r.branch) || '-'}</td>
+                        <td>${loanAprStatusBadge(r.status)}</td>
+                        <td style="white-space:nowrap;">
+                            <button type="button" onclick="loanAprSelect('${loanAprEsc(no)}')" style="padding:6px 12px; background:#1e3c72; color:white; border:none; border-radius:6px; cursor:pointer; font-weight:bold;">নির্বাচন</button>
+                            ${deletable ? `<button type="button" onclick="loanAprDelete('${loanAprEsc(no)}')" style="padding:6px 12px; background:#dc2626; color:white; border:none; border-radius:6px; cursor:pointer; font-weight:bold; margin-left:6px;">ডিলিট</button>` : ''}
+                        </td>
+                    </tr>`;
+            });
+            tbody.innerHTML = html;
+        }
+ 
+        // ---------- রিফ্রেশ / সার্চ / ক্লিয়ার ----------
+        async function loanAprRefresh(isAuto) {
+            if (isLoanAprBusy) return;
+            const btn = document.getElementById('loanAprRefreshBtn');
+            const orig = btn ? btn.innerText : 'রিফ্রেশ';
+            if (btn) { btn.disabled = true; btn.innerText = 'লোড হচ্ছে...'; }
+            try {
+                const ok = await loanAprLoadAll();
+                if (!ok) {
+                    alert('আপনার ইউজারে কোনো ব্রাঞ্চ সেট করা নেই, তাই লোন আবেদন দেখানো যাচ্ছে না। এডমিনকে জানান।');
+                }
+                const searchEl = document.getElementById('loanAprSearchInput');
+                const pickEl = document.getElementById('loanAprDatePick');
+                if (searchEl) searchEl.value = '';
+                if (pickEl) pickEl.value = '';
+                loanAprList = loanAprAll.slice();
+                loanAprCloseDetail(true);
+                loanAprRenderTable();
+                loanAprRenderTotals();
+                if (ok && loanAprAll.length === 0 && !isAuto) {
+                    alert('আপনার ব্রাঞ্চে কোনো লোন আবেদন নেই।');
+                }
+            } catch (e) {
+                console.error(e);
+                alert('লোন আবেদন লোড করতে সমস্যা হয়েছে!\n' + (e.code || '') + ' ' + (e.message || ''));
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerText = orig; }
+            }
+        }
+ 
+        async function loanAprSearch() {
+            const query = (document.getElementById('loanAprSearchInput').value || '').trim();
+            if (!query) {
+                alert('অনুগ্রহ করে অ্যাকাউন্ট নম্বর, NID, লোন নম্বর অথবা তারিখ লিখুন! সব আবেদন দেখতে "রিফ্রেশ" চাপুন।');
+                return;
+            }
+            try {
+                const ok = await loanAprLoadAll();
+                if (!ok) {
+                    alert('আপনার ইউজারে কোনো ব্রাঞ্চ সেট করা নেই, তাই লোন আবেদন দেখানো যাচ্ছে না।');
+                    return;
+                }
+            } catch (e) {
+                console.error(e);
+                alert('লোন আবেদন লোড করতে সমস্যা হয়েছে!\n' + (e.code || '') + ' ' + (e.message || ''));
+                return;
+            }
+ 
+            const { matched, notFound } = loanAprFilterRecords(loanAprAll, query);
+            loanAprList = matched;
+            loanAprCloseDetail(true);
+            loanAprRenderTable();
+            loanAprRenderTotals();
+ 
+            if (matched.length === 0) {
+                alert('এই তথ্য দিয়ে আপনার ব্রাঞ্চে কোনো লোন আবেদন পাওয়া যায়নি!');
+                return;
+            }
+            if (matched.length === 1) {
+                await loanAprSelect(loanAprNo(matched[0]));
+            }
+            if (notFound.length > 0) {
+                alert('এগুলোতে কোনো আবেদন পাওয়া যায়নি: ' + notFound.join(', '));
+            }
+        }
+ 
+        async function loanAprSearchByPickedDate() {
+            const picked = document.getElementById('loanAprDatePick').value;
+            if (!picked) return;
+            document.getElementById('loanAprSearchInput').value = picked;
+            await loanAprSearch();
+        }
+ 
+        function loanAprClear() {
+            const searchEl = document.getElementById('loanAprSearchInput');
+            const pickEl = document.getElementById('loanAprDatePick');
+            const filterEl = document.getElementById('loanAprStatusFilter');
+            if (searchEl) searchEl.value = '';
+            if (pickEl) pickEl.value = '';
+            if (filterEl) filterEl.value = '';
+            loanAprList = [];
+            loanAprCloseDetail(true);
+            loanAprRenderTable();
+            loanAprRenderTotals();
+        }
+ 
+        // ---------- আবেদন নির্বাচন ও এডিট ফর্ম ----------
+        function loanAprCloseDetail(silent) {
+            loanAprSelected = null;
+            const sec = document.getElementById('loanAprDetailSection');
+            if (sec) sec.style.display = 'none';
+            if (!silent) {
+                loanAprRenderTable();
+                loanAprRenderTotals();
+            }
+        }
+ 
+        function loanAprSetEditable(editable, status) {
+            const ids = ['loanAprType', 'loanAprTenure', 'loanAprAmount', 'loanAprRate',
+                'loanAprGrName', 'loanAprGrFather', 'loanAprGrNid', 'loanAprGrMobile',
+                'loanAprGrOccupation', 'loanAprGrRelation', 'loanAprGrAddress'];
+            ids.forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.disabled = !editable;
+            });
+            const saveBtn = document.getElementById('loanAprBtnSave');
+            const grantBtn = document.getElementById('loanAprBtnGrant');
+            const delBtn = document.getElementById('loanAprBtnDelete');
+            if (saveBtn) saveBtn.style.display = editable ? '' : 'none';
+            if (grantBtn) grantBtn.style.display = editable ? '' : 'none';
+            if (delBtn) delBtn.style.display = LOAN_APR_DELETABLE_STATUSES.includes(status || '') ? '' : 'none';
+            const hint = document.getElementById('loanAprEditHint');
+            if (hint) hint.innerText = editable ? '(সব তথ্য এডিট করা যাবে)' : '(অনুমোদিত আবেদন আর এডিট করা যায় না)';
+        }
+ 
+        async function loanAprSelect(loanNo) {
+            const rec = loanAprAll.find(r => loanAprNo(r) === String(loanNo).trim());
+            if (!rec) return;
+            loanAprSelected = rec;
+ 
+            const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v === undefined || v === null ? '' : v; };
+            const gr = rec.grantor || {};
+ 
+            set('loanAprLoanNo', loanAprNo(rec));
+            set('loanAprAppDate', loanFormatDateDisplay(rec.date));
+            set('loanAprAppliedBy', `${rec.userName || '-'} (${rec.userId || '-'})`);
+            document.getElementById('loanAprStatusView').innerHTML = loanAprStatusBadge(rec.status);
+ 
+            const tenureSel = document.getElementById('loanAprTenure');
+            if (rec.loanTenure && !Array.from(tenureSel.options).some(o => o.value === rec.loanTenure)) {
+                const opt = document.createElement('option');
+                opt.value = rec.loanTenure;
+                opt.textContent = rec.loanTenure;
+                tenureSel.appendChild(opt);
+            }
+            set('loanAprType', rec.loanType || '');
+            set('loanAprTenure', rec.loanTenure || '');
+            set('loanAprAmount', rec.loanAmount);
+            set('loanAprRate', rec.serviceChargeRate || '');
+ 
+            set('loanAprGrName', gr.name);
+            set('loanAprGrFather', gr.fatherName);
+            set('loanAprGrNid', gr.nid);
+            set('loanAprGrMobile', gr.mobile);
+            set('loanAprGrOccupation', gr.occupation);
+            set('loanAprGrRelation', gr.relation);
+            set('loanAprGrAddress', gr.address);
+            document.getElementById('loanAprGrPhoto').innerHTML = gr.photoBase64
+                ? `<img src="${gr.photoBase64}" alt="Grantor Photo" style="width: 100px; height: 118px; object-fit: cover; border-radius: 8px; border: 2px solid #1e3c72;">`
+                : `<div style="width:100px; height:118px; border-radius:8px; border:2px dashed #cbd5e1; display:flex; align-items:center; justify-content:center; color:#94a3b8; font-size:12px; text-align:center;">ছবি নেই</div>`;
+ 
+            loanAprSetEditable(rec.status === 'Pending', rec.status);
+            loanAprRecalc();
+ 
+            document.getElementById('loanAprDetailSection').style.display = 'block';
+            loanAprRenderTable();
+            loanAprRenderTotals();
+ 
+            // সদস্য ও নমিনির সম্পূর্ণ তথ্য (সদস্য তালিকা থেকে; না পেলে আবেদনের সময়ের তথ্য)
+            const cardBox = document.getElementById('loanAprMemberCard');
+            let memberRecord = null;
+            try {
+                const members = await refreshSomitiMembersCache(false);
+                const wanted = String(rec.accNumber || '').trim();
+                memberRecord = members.find(m => String(m.accNumber || m.id || '').trim() === wanted) || null;
+            } catch (e) {
+                console.error(e);
+            }
+            if (!memberRecord) {
+                memberRecord = { id: rec.accNumber, accNumber: rec.accNumber, status: 'Active', member: rec.member || {}, nominee: rec.nominee || {} };
+            }
+            if (loanAprSelected && loanAprNo(loanAprSelected) === loanAprNo(rec)) {
+                cardBox.innerHTML = buildDepositMemberNomineeCardHtml(memberRecord);
+            }
+        }
+ 
+        function loanAprRecalc() {
+            if (!loanAprSelected) return;
+            const val = id => (document.getElementById(id)?.value || '');
+            const startIso = loanAprSelected.date || loanTodayLocalIso();
+            const r = loanCompute(val('loanAprType').trim(), val('loanAprTenure').trim(), startIso, parseFloat(val('loanAprAmount')) || 0, val('loanAprRate'));
+            const editable = (loanAprSelected.status || '') === 'Pending';
+            const io = r.isInterestOnly;
+ 
+            const setLabel = (id, text) => { const el = document.getElementById(id); if (el) el.innerText = text; };
+            setLabel('loanAprLblRate', io ? 'মাসিক সার্ভিস চার্জ হার (%):' : 'সার্ভিস চার্জ হার (%):');
+            setLabel('loanAprLblCharge', io ? 'মাসিক সার্ভিস চার্জ:' : 'সার্ভিস চার্জের পরিমাণ:');
+            setLabel('loanAprLblEach', io ? 'প্রতি মাসে প্রদেয় (সার্ভিস চার্জ):' : 'প্রতি কিস্তির পরিমাণ:');
+            setLabel('loanAprLblTenure', 'মেয়াদ:');
+ 
+            const tenureSel = document.getElementById('loanAprTenure');
+            if (tenureSel) {
+                tenureSel.disabled = !editable || io;
+                if (io) tenureSel.selectedIndex = 0;
+                if (tenureSel.options && tenureSel.options[0]) {
+                    tenureSel.options[0].text = io ? 'প্রযোজ্য নয়' : 'মেয়াদ নির্বাচন করুন...';
+                }
+            }
+            ['loanAprTotal', 'loanAprCount', 'loanAprMaturity'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.placeholder = io ? 'প্রযোজ্য নয়' : '';
+            });
+ 
+            const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+            set('loanAprCharge', r.principal > 0 && r.rate > 0 ? loanFormatMoney(r.serviceCharge) : '');
+            set('loanAprTotal', (!io && r.principal > 0) ? loanFormatMoney(r.totalPayable) : '');
+            set('loanAprCount', r.installments > 0 ? `${r.installments} টি` : '');
+            set('loanAprEach', r.installmentAmount > 0 ? loanFormatMoney(r.installmentAmount) : '');
+            set('loanAprMaturity', r.maturityIso ? loanFormatDateDisplay(r.maturityIso) : '');
+ 
+            const sum = document.getElementById('loanAprSummary');
+            if (sum) {
+                if (io && r.principal > 0 && r.installmentAmount > 0) {
+                    sum.innerHTML = `<b>মাসিক ইন্টারেস্ট</b> ঋণ: <b>${loanFormatMoney(r.principal)}</b> ঋণের উপর প্রতি মাসে <b>${r.rate}%</b> হারে সার্ভিস চার্জ <b style="color:#15803d;">${loanFormatMoney(r.installmentAmount)}</b> দিতে হবে। মূল টাকা কিস্তিতে পরিশোধ হবে না।`;
+                } else if (!io && r.typeObj && r.tenureObj && r.principal > 0 && r.installmentAmount > 0) {
+                    sum.innerHTML = `<b>${r.tenureObj.label}</b> মেয়াদে <b>${loanFormatMoney(r.principal)}</b> ঋণ। মোট পরিশোধ <b>${loanFormatMoney(r.totalPayable)}</b>, <b>${r.installments} টি ${r.typeObj.label}</b> কিস্তিতে প্রতি কিস্তি <b style="color:#15803d;">${loanFormatMoney(r.installmentAmount)}</b>।`;
+                } else {
+                    sum.innerText = 'ঋণের ধরন, মেয়াদ, পরিমাণ ও হার দিলে এখানে সারাংশ দেখাবে।';
+                }
+            }
+        }
+ 
+        // ---------- সেভ / গ্রান্ট ----------
+        async function loanAprSaveChanges(isGrant) {
+            if (isLoanAprBusy) return;
+            if (!loanAprSelected) {
+                alert('প্রথমে তালিকা থেকে একটি আবেদন নির্বাচন করুন!');
+                return;
+            }
+            const rec = loanAprSelected;
+            const loanNo = loanAprNo(rec);
+            if ((rec.status || '') !== 'Pending') {
+                alert('শুধু "অনুমোদনের অপেক্ষায়" থাকা আবেদন এডিট বা অনুমোদন করা যায়।');
+                return;
+            }
+ 
+            const val = id => (document.getElementById(id)?.value || '').trim();
+            const grantor = {
+                name: val('loanAprGrName'),
+                fatherName: val('loanAprGrFather'),
+                nid: val('loanAprGrNid'),
+                mobile: val('loanAprGrMobile'),
+                occupation: val('loanAprGrOccupation'),
+                relation: val('loanAprGrRelation'),
+                address: val('loanAprGrAddress'),
+                photoBase64: (rec.grantor && rec.grantor.photoBase64) || ''
+            };
+            if (!grantor.name || !grantor.nid || !grantor.mobile || !grantor.address) {
+                alert('গ্রান্টারের নাম, NID, মোবাইল নাম্বার ও ঠিকানা খালি রাখা যাবে না!');
+                return;
+            }
+            const memberNid = String(rec.nid || (rec.member && rec.member.nid) || '').trim();
+            if (memberNid && loanBanglaDigitsToEnglish(grantor.nid) === loanBanglaDigitsToEnglish(memberNid)) {
+                alert('গ্রান্টারের NID সদস্যের NID এর সমান হতে পারবে না!');
+                return;
+            }
+ 
+            const rateText = val('loanAprRate');
+            const amount = parseFloat(val('loanAprAmount')) || 0;
+            const r = loanCompute(val('loanAprType'), val('loanAprTenure'), rec.date || loanTodayLocalIso(), amount, rateText);
+ 
+            if (!r.typeObj) { alert('অনুগ্রহ করে ঋণের ধরন নির্বাচন করুন!'); return; }
+            if (!r.isInterestOnly && !r.tenureObj) { alert('অনুগ্রহ করে মেয়াদ নির্বাচন করুন!'); return; }
+            if (amount <= 0) { alert('ঋণের পরিমাণ লিখুন!'); return; }
+            if (!rateText) { alert('সার্ভিস চার্জের হার লিখুন!'); return; }
+            if (r.isInterestOnly) {
+                if (r.installmentAmount <= 0) { alert('মাসিক সার্ভিস চার্জের হিসাব করা যায়নি!'); return; }
+            } else if (r.installments <= 0 || r.installmentAmount <= 0) {
+                alert('কিস্তির হিসাব করা যায়নি, ঋণের ধরন ও মেয়াদ আবার দেখুন!');
+                return;
+            }
+ 
+            if (isGrant) {
+                const detail = r.isInterestOnly
+                    ? `প্রতি মাসে সার্ভিস চার্জ: ${loanFormatMoney(r.installmentAmount)}`
+                    : `কিস্তি: ${r.installments} টি × ${loanFormatMoney(r.installmentAmount)}`;
+                const ok = confirm(
+                    `এই লোন আবেদন গ্রান্ট (অনুমোদন) করবেন?\n\n` +
+                    `লোন নং: ${loanNo}\nসদস্য: ${rec.memberName || '-'} (Acc: ${rec.accNumber || '-'})\n` +
+                    `ধরন: ${r.typeObj.label}\nঋণ: ${loanFormatMoney(r.principal)}\n${detail}`
+                );
+                if (!ok) return;
+            }
+ 
+            const scope = loanAprGetScope();
+            const nowIso = new Date().toISOString();
+            const fields = {
+                loanType: r.typeObj.label,
+                loanTypeKey: r.typeObj.key,
+                loanTenure: r.tenureObj ? r.tenureObj.label : '',
+                tenureMonths: r.tenureObj ? r.tenureObj.months : 0,
+                isInterestOnly: !!r.isInterestOnly,
+                monthlyServiceCharge: r.isInterestOnly ? r.installmentAmount : 0,
+                loanAmount: r.principal,
+                serviceChargeRate: rateText,
+                serviceChargePercent: r.rate,
+                serviceChargeAmount: r.serviceCharge,
+                totalPayable: r.totalPayable,
+                totalInstallments: r.installments,
+                installmentAmount: r.installmentAmount,
+                maturityDate: r.maturityIso,
+                grantor: grantor,
+                updatedAt: nowIso,
+                updatedByUserId: scope.userId,
+                updatedByUserName: scope.userName
+            };
+            if (isGrant) {
+                fields.status = 'Approved';
+                fields.approvedAt = nowIso;
+                fields.approvedDate = loanTodayLocalIso();
+                fields.approvedByUserId = scope.userId;
+                fields.approvedByUserName = scope.userName;
+                fields.approvedByBranch = scope.branch;
+            }
+ 
+            isLoanAprBusy = true;
+            const btn = document.getElementById(isGrant ? 'loanAprBtnGrant' : 'loanAprBtnSave');
+            const origText = btn ? btn.innerText : '';
+            if (btn) { btn.disabled = true; btn.innerText = 'অপেক্ষা করুন...'; }
+            try {
+                await loanAprUpdateTx(loanNo, fields, loanAprVersion(rec), scope);
+                Object.assign(rec, fields);
+                loanAprRenderTable();
+                loanAprRenderTotals();
+                if (isGrant) {
+                    loanAprSetEditable(false, 'Approved');
+                    document.getElementById('loanAprStatusView').innerHTML = loanAprStatusBadge('Approved');
+                    alert(`লোন নং ${loanNo} সফলভাবে গ্রান্ট (অনুমোদন) করা হয়েছে!`);
+                } else {
+                    alert(`লোন নং ${loanNo} এর পরিবর্তন সেভ হয়েছে!`);
+                }
+            } catch (e) {
+                console.error(e);
+                alert(loanAprErrorMessage(e));
+            } finally {
+                isLoanAprBusy = false;
+                if (btn) { btn.disabled = false; btn.innerText = origText; }
+            }
+        }
+ 
+        // ---------- ডিলিট ----------
+        async function loanAprDelete(loanNo) {
+            if (isLoanAprBusy) return;
+            const rec = loanAprAll.find(r => loanAprNo(r) === String(loanNo).trim());
+            if (!rec) return;
+ 
+            if (!LOAN_APR_DELETABLE_STATUSES.includes(rec.status || '')) {
+                alert('এই স্ট্যাটাসের আবেদন ডিলিট করা যাবে না।');
+                return;
+            }
+            const ok = confirm(
+                `লোন নং ${loanAprNo(rec)} (${rec.memberName || '-'}, ঋণ ${loanFormatMoney(rec.loanAmount)}) এর আবেদন ডিলিট করবেন?\n\n` +
+                `ডিলিট করলে এটি তালিকা থেকে চলে যাবে।`
+            );
+            if (!ok) return;
+ 
+            const scope = loanAprGetScope();
+            isLoanAprBusy = true;
+            try {
+                await loanAprDeleteTx(loanAprNo(rec), loanAprVersion(rec), scope, {
+                    userId: scope.userId, userName: scope.userName, branch: scope.branch
+                });
+                loanAprAll = loanAprAll.filter(r => loanAprNo(r) !== loanAprNo(rec));
+                loanAprList = loanAprList.filter(r => loanAprNo(r) !== loanAprNo(rec));
+                if (loanAprSelected && loanAprNo(loanAprSelected) === loanAprNo(rec)) {
+                    loanAprCloseDetail(true);
+                }
+                loanAprRenderTable();
+                loanAprRenderTotals();
+                alert(`লোন নং ${loanAprNo(rec)} এর আবেদন ডিলিট হয়েছে।`);
+            } catch (e) {
+                console.error(e);
+                alert(loanAprErrorMessage(e));
+            } finally {
+                isLoanAprBusy = false;
+            }
         }
 
         // =========================================================================
