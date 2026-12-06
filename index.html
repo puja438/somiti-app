@@ -6977,17 +6977,23 @@
             savFillUserInfoBar(userInfo.userId, userInfo.userName, userInfo.branch);
             renderSavingsSearchListTable([]);
         }
-                    // =========================================================================
+        =========================================================================
         // লোন ব্যবস্থাপনা: লোন আবেদন (Loan-1)
         // =========================================================================
         let activeLoanMemberRecord = null;
         let isSavingLoanApplication = false;
+        let loanGrantorPhotoData = '';
+        let loanGrantorPhotoPromise = null;
  
         const LOAN_TYPE_LIST = [
             { label: "দৈনিক", key: "daily" },
             { label: "সাপ্তাহিক", key: "weekly" },
-            { label: "মাসিক", key: "monthly" }
+            { label: "মাসিক", key: "monthly" },
+            { label: "মাসিক ইন্টারেস্ট", key: "monthly_interest" }
         ];
+ 
+        // মাসিক ইন্টারেস্ট ঋণ: মূল টাকা কিস্তিতে নেই, প্রতি মাসে শুধু সার্ভিস চার্জ দিতে হয়
+        const LOAN_INTEREST_ONLY_KEY = "monthly_interest";
  
         const LOAN_NUMBER_WORDS = ["এক", "দুই", "তিন", "চার", "পাঁচ", "ছয়", "সাত", "আট", "নয়", "দশ", "এগারো"];
  
@@ -7075,16 +7081,28 @@
             return days;
         }
  
-        // হিসাব: সার্ভিস চার্জ = ঋণ × হার ÷ ১০০ (পুরো ঋণের উপর একবার)
-        //        মোট = ঋণ + সার্ভিস চার্জ,  কিস্তি = মোট ÷ কিস্তির সংখ্যা (পরের পূর্ণ টাকায় রাউন্ড-আপ)
+        // হিসাব:
+        //  • সাধারণ ঋণ (দৈনিক/সাপ্তাহিক/মাসিক): সার্ভিস চার্জ = ঋণ × হার ÷ ১০০ (পুরো ঋণের উপর একবার)
+        //      মোট = ঋণ + সার্ভিস চার্জ,  কিস্তি = মোট ÷ কিস্তির সংখ্যা (পরের পূর্ণ টাকায় রাউন্ড-আপ)
+        //  • মাসিক ইন্টারেস্ট ঋণ: প্রতি মাসের সার্ভিস চার্জ = ঋণ × হার ÷ ১০০ (পরের পূর্ণ টাকায় রাউন্ড-আপ)
+        //      এতে মোট, কিস্তির সংখ্যা ও মেয়াদ শেষের তারিখ থাকে না
         // *** হিসাবের নিয়ম বদলাতে চাইলে শুধু এই ফাংশনটি বদলান ***
         function loanCompute(typeLabel, tenureLabel, startIso, amount, rateText) {
             const typeObj = LOAN_TYPE_LIST.find(t => t.label === typeLabel) || null;
-            const tenureObj = LOAN_TENURE_LIST.find(t => t.label === tenureLabel) || null;
             const rate = loanParseRate(rateText);
             const principal = Number(amount) || 0;
- 
             const serviceCharge = loanRound2(principal * rate / 100);
+ 
+            // মাসিক ইন্টারেস্ট: শুধু প্রতি মাসের সার্ভিস চার্জ
+            if (typeObj && typeObj.key === LOAN_INTEREST_ONLY_KEY) {
+                return {
+                    typeObj, tenureObj: null, startIso, rate, principal, isInterestOnly: true,
+                    serviceCharge, totalPayable: 0, maturityIso: '', installments: 0,
+                    installmentAmount: serviceCharge > 0 ? Math.ceil(serviceCharge) : 0
+                };
+            }
+ 
+            const tenureObj = LOAN_TENURE_LIST.find(t => t.label === tenureLabel) || null;
             const totalPayable = loanRound2(principal + serviceCharge);
  
             let maturityIso = '';
@@ -7097,7 +7115,33 @@
             }
             const installmentAmount = installments > 0 && totalPayable > 0 ? Math.ceil(totalPayable / installments) : 0;
  
-            return { typeObj, tenureObj, startIso, rate, principal, serviceCharge, totalPayable, maturityIso, installments, installmentAmount };
+            return { typeObj, tenureObj, startIso, rate, principal, isInterestOnly: false, serviceCharge, totalPayable, maturityIso, installments, installmentAmount };
+        }
+ 
+        // ঋণের ধরন অনুযায়ী ফর্মের লেবেল ও ঘর বদলায় (মাসিক ইন্টারেস্টে মেয়াদ/মোট/কিস্তি/শেষ তারিখ প্রযোজ্য নয়)
+        function loanApplyTypeUi(isInterestOnly) {
+            const star = ' <span style="color:#dc2626;">*</span>';
+            const setLabel = (id, html) => {
+                const el = document.getElementById(id);
+                if (el) el.innerHTML = html;
+            };
+            setLabel('loanLblRate', (isInterestOnly ? 'মাসিক সার্ভিস চার্জ হার (%):' : 'সার্ভিস চার্জ হার (%):') + star);
+            setLabel('loanLblCharge', isInterestOnly ? 'মাসিক সার্ভিস চার্জ:' : 'সার্ভিস চার্জের পরিমাণ:');
+            setLabel('loanLblEach', isInterestOnly ? 'প্রতি মাসে প্রদেয় (সার্ভিস চার্জ):' : 'প্রতি কিস্তির পরিমাণ:');
+            setLabel('loanLblTenure', 'মেয়াদ:' + (isInterestOnly ? '' : star));
+ 
+            const tenureSel = document.getElementById('loanTenureSelect');
+            if (tenureSel) {
+                tenureSel.disabled = isInterestOnly;
+                if (isInterestOnly) tenureSel.selectedIndex = 0;
+                if (tenureSel.options && tenureSel.options[0]) {
+                    tenureSel.options[0].text = isInterestOnly ? 'প্রযোজ্য নয়' : 'মেয়াদ নির্বাচন করুন...';
+                }
+            }
+            ['loanTotalPayable', 'loanInstallmentCount', 'loanMaturityDate'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.placeholder = isInterestOnly ? 'প্রযোজ্য নয়' : '';
+            });
         }
  
         function loanRecalculate() {
@@ -7109,6 +7153,8 @@
                 document.getElementById('loanRateInput')?.value || ''
             );
  
+            loanApplyTypeUi(r.isInterestOnly);
+ 
             const elCharge = document.getElementById('loanServiceChargeAmount');
             const elTotal = document.getElementById('loanTotalPayable');
             const elInst = document.getElementById('loanInstallmentCount');
@@ -7117,13 +7163,18 @@
             const elSummary = document.getElementById('loanSummaryText');
  
             if (elCharge) elCharge.value = r.principal > 0 && r.rate > 0 ? loanFormatMoney(r.serviceCharge) : '';
-            if (elTotal) elTotal.value = r.principal > 0 ? loanFormatMoney(r.totalPayable) : '';
+            if (elTotal) elTotal.value = (!r.isInterestOnly && r.principal > 0) ? loanFormatMoney(r.totalPayable) : '';
             if (elInst) elInst.value = r.installments > 0 ? `${r.installments} টি` : '';
             if (elEach) elEach.value = r.installmentAmount > 0 ? loanFormatMoney(r.installmentAmount) : '';
             if (elMat) elMat.value = r.maturityIso ? loanFormatDateDisplay(r.maturityIso) : '';
  
             if (elSummary) {
-                if (r.typeObj && r.tenureObj && r.principal > 0 && r.installmentAmount > 0) {
+                if (r.isInterestOnly && r.principal > 0 && r.installmentAmount > 0) {
+                    elSummary.innerHTML =
+                        `<b>মাসিক ইন্টারেস্ট</b> ঋণ: <b>${loanFormatMoney(r.principal)}</b> ঋণের উপর প্রতি মাসে <b>${r.rate}%</b> হারে ` +
+                        `সার্ভিস চার্জ <b style="color:#15803d;">${loanFormatMoney(r.installmentAmount)}</b> দিতে হবে। ` +
+                        `মূল টাকা কিস্তিতে পরিশোধ হবে না।`;
+                } else if (!r.isInterestOnly && r.typeObj && r.tenureObj && r.principal > 0 && r.installmentAmount > 0) {
                     elSummary.innerHTML =
                         `<b>${r.tenureObj.label}</b> মেয়াদে <b>${loanFormatMoney(r.principal)}</b> ঋণ। ` +
                         `মোট পরিশোধ <b>${loanFormatMoney(r.totalPayable)}</b>, ` +
@@ -7133,6 +7184,93 @@
                     elSummary.innerText = 'ঋণের ধরন, মেয়াদ, পরিমাণ ও হার দিলে এখানে সারাংশ দেখাবে।';
                 }
             }
+        }
+ 
+        // ---------- গ্রান্টারের ছবি ----------
+        // ছবি ছোট করে (সর্বোচ্চ ৪৮০px, JPEG) নেওয়া হয়, যাতে ডাটাবেজের ডকুমেন্ট বড় না হয়
+        function loanCompressImageToBase64(file, maxSide, quality) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onerror = () => reject(new Error('ছবি পড়া যায়নি'));
+                reader.onload = () => {
+                    const img = new Image();
+                    img.onerror = () => reject(new Error('ছবি খোলা যায়নি'));
+                    img.onload = () => {
+                        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+                        const w = Math.max(1, Math.round(img.width * scale));
+                        const h = Math.max(1, Math.round(img.height * scale));
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        const c2d = canvas.getContext('2d');
+                        c2d.fillStyle = '#ffffff';
+                        c2d.fillRect(0, 0, w, h);
+                        c2d.drawImage(img, 0, 0, w, h);
+                        resolve(canvas.toDataURL('image/jpeg', quality));
+                    };
+                    img.src = reader.result;
+                };
+                reader.readAsDataURL(file);
+            });
+        }
+ 
+        function loanRenderGrantorPhotoPreview() {
+            const box = document.getElementById('loanGrPhotoPreview');
+            if (!box) return;
+            if (!loanGrantorPhotoData) {
+                box.innerHTML = '';
+                return;
+            }
+            box.innerHTML = `
+                <div style="display:flex; align-items:flex-end; gap:10px;">
+                    <img src="${loanGrantorPhotoData}" alt="Grantor Photo" style="width: 90px; height: 105px; object-fit: cover; border-radius: 8px; border: 2px solid #1e3c72;">
+                    <button type="button" onclick="loanRemoveGrantorPhoto()" style="padding: 5px 12px; background: #fee2e2; color: #b91c1c; border: 1px solid #fecaca; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: bold;">ছবি মুছুন</button>
+                </div>`;
+        }
+ 
+        function loanOnGrantorPhotoChange(event) {
+            const input = event.target;
+            const file = input.files && input.files[0];
+            loanGrantorPhotoData = '';
+            loanGrantorPhotoPromise = null;
+            loanRenderGrantorPhotoPreview();
+            if (!file) return;
+ 
+            if (!/^image\//.test(file.type || '')) {
+                alert('অনুগ্রহ করে একটি ছবি (JPG/PNG) নির্বাচন করুন!');
+                input.value = '';
+                return;
+            }
+ 
+            loanGrantorPhotoPromise = loanCompressImageToBase64(file, 480, 0.8)
+                .then(data => {
+                    loanGrantorPhotoData = data;
+                    loanRenderGrantorPhotoPreview();
+                })
+                .catch(err => {
+                    console.error(err);
+                    input.value = '';
+                    alert('ছবি প্রসেস করতে সমস্যা হয়েছে! অন্য ছবি দিয়ে চেষ্টা করুন।');
+                });
+        }
+ 
+        function loanResetGrantorPhoto() {
+            loanGrantorPhotoData = '';
+            loanGrantorPhotoPromise = null;
+            const input = document.getElementById('loanGrPhoto');
+            if (input) input.value = '';
+            loanRenderGrantorPhotoPreview();
+        }
+ 
+        function loanRemoveGrantorPhoto() {
+            loanResetGrantorPhoto();
+        }
+ 
+        // লোন ডকুমেন্টে সদস্য/নমিনির ছবি কপি করা হয় না (ডকুমেন্ট ছোট রাখতে); ছবি members কালেকশনেই আছে
+        function loanStripPhoto(obj) {
+            const copy = Object.assign({}, obj || {});
+            delete copy.photoBase64;
+            return copy;
         }
  
         function loanNidKey(nid, accNumber) {
@@ -7263,7 +7401,7 @@
                 </div>`;
         }
  
-        function loanReadonlyHtml(id, label, tone) {
+        function loanReadonlyHtml(id, label, tone, labelId) {
             const t = tone === 'green'
                 ? 'border:1px solid #86efac; background:#dcfce7; color:#15803d;'
                 : (tone === 'blue'
@@ -7271,7 +7409,7 @@
                     : 'border:1px solid #cbd5e1; background:#eef2f6;');
             return `
                 <div>
-                    <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <label ${labelId ? `id="${labelId}"` : ''} style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
                     <input type="text" id="${id}" readonly style="width:100%; padding:10px 12px; ${t} border-radius:8px; box-sizing:border-box; font-weight:bold;">
                 </div>`;
         }
@@ -7332,6 +7470,11 @@
                             </button>
                         </div>
                         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
+                            <div>
+                                <label for="loanGrPhoto" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">গ্রান্টারের ছবি:</label>
+                                <input type="file" id="loanGrPhoto" accept="image/*" onchange="loanOnGrantorPhotoChange(event)" style="width:100%; padding:8px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white;">
+                                <div id="loanGrPhotoPreview" style="margin-top: 8px;"></div>
+                            </div>
                             ${loanInputHtml('loanGrName', 'গ্রান্টারের নাম: <span style="color:#dc2626;">*</span>', 'placeholder="পূর্ণ নাম"')}
                             ${loanInputHtml('loanGrFather', 'পিতা / স্বামীর নাম:', '')}
                             ${loanInputHtml('loanGrNid', 'গ্রান্টারের NID: <span style="color:#dc2626;">*</span>', 'placeholder="এনআইডি নাম্বার"')}
@@ -7365,7 +7508,7 @@
                                 </select>
                             </div>
                             <div>
-                                <label for="loanTenureSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ: <span style="color:#dc2626;">*</span></label>
+                                <label id="loanLblTenure" for="loanTenureSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মেয়াদ: <span style="color:#dc2626;">*</span></label>
                                 <select id="loanTenureSelect" onchange="loanRecalculate()" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
                                     <option value="">মেয়াদ নির্বাচন করুন...</option>
                                     ${tenureOptionsHtml}
@@ -7376,13 +7519,13 @@
                                 <input type="number" id="loanAmountInput" min="0" step="any" oninput="loanRecalculate()" placeholder="ঋণের পরিমাণ..." style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
                             </div>
                             <div>
-                                <label for="loanRateInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সার্ভিস চার্জ হার (%): <span style="color:#dc2626;">*</span></label>
+                                <label id="loanLblRate" for="loanRateInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সার্ভিস চার্জ হার (%): <span style="color:#dc2626;">*</span></label>
                                 <input type="text" id="loanRateInput" oninput="loanRecalculate()" placeholder="যেমন: ১০% বা 10" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
                             </div>
-                            ${loanReadonlyHtml('loanServiceChargeAmount', 'সার্ভিস চার্জের পরিমাণ:')}
+                            ${loanReadonlyHtml('loanServiceChargeAmount', 'সার্ভিস চার্জের পরিমাণ:', '', 'loanLblCharge')}
                             ${loanReadonlyHtml('loanTotalPayable', 'মূল টাকা ও সার্ভিস চার্জসহ মোট:', 'green')}
                             ${loanReadonlyHtml('loanInstallmentCount', 'কিস্তির সংখ্যা:')}
-                            ${loanReadonlyHtml('loanInstallmentAmount', 'প্রতি কিস্তির পরিমাণ:', 'green')}
+                            ${loanReadonlyHtml('loanInstallmentAmount', 'প্রতি কিস্তির পরিমাণ:', 'green', 'loanLblEach')}
                             ${loanReadonlyHtml('loanMaturityDate', 'মেয়াদ শেষের তারিখ (আনুমানিক):')}
                         </div>
  
@@ -7486,7 +7629,8 @@
                 mobile: val('loanGrMobile'),
                 occupation: val('loanGrOccupation'),
                 relation: val('loanGrRelation'),
-                address: val('loanGrAddress')
+                address: val('loanGrAddress'),
+                photoBase64: loanGrantorPhotoData || ''
             };
         }
  
@@ -7506,6 +7650,11 @@
             const nom = activeLoanMemberRecord.nominee || {};
             const memberAccNo = String(activeLoanMemberRecord.accNumber || activeLoanMemberRecord.id || '').trim();
             const memberNid = String(mem.nid || activeLoanMemberRecord.nid || '').trim();
+ 
+            // ছবি প্রসেস হচ্ছে থাকলে শেষ হওয়া পর্যন্ত অপেক্ষা
+            if (loanGrantorPhotoPromise) {
+                try { await loanGrantorPhotoPromise; } catch (e) { console.error(e); }
+            }
  
             // গ্রান্টারের তথ্য যাচাই
             const grantor = loanReadGrantor();
@@ -7530,7 +7679,7 @@
                 alert('অনুগ্রহ করে ঋণের ধরন নির্বাচন করুন!');
                 return;
             }
-            if (!r.tenureObj) {
+            if (!r.isInterestOnly && !r.tenureObj) {
                 alert('অনুগ্রহ করে মেয়াদ নির্বাচন করুন!');
                 return;
             }
@@ -7542,19 +7691,29 @@
                 alert('অনুগ্রহ করে সার্ভিস চার্জের হার লিখুন!');
                 return;
             }
-            if (r.installments <= 0 || r.installmentAmount <= 0) {
+            if (r.isInterestOnly) {
+                if (r.installmentAmount <= 0) {
+                    alert('মাসিক সার্ভিস চার্জের হিসাব করা যায়নি, ঋণের পরিমাণ ও হার আবার দেখুন!');
+                    return;
+                }
+            } else if (r.installments <= 0 || r.installmentAmount <= 0) {
                 alert('কিস্তির হিসাব করা যায়নি, ঋণের ধরন ও মেয়াদ আবার দেখুন!');
                 return;
             }
  
             const memberDisplayName = mem.name || activeLoanMemberRecord.name || '-';
+            const loanDetailLines = r.isInterestOnly
+                ? `ধরন: ${r.typeObj.label}\n` +
+                  `ঋণ: ${loanFormatMoney(r.principal)}\n` +
+                  `প্রতি মাসে সার্ভিস চার্জ: ${loanFormatMoney(r.installmentAmount)}`
+                : `ধরন: ${r.typeObj.label} | মেয়াদ: ${r.tenureObj.label}\n` +
+                  `ঋণ: ${loanFormatMoney(r.principal)} | মোট: ${loanFormatMoney(r.totalPayable)}\n` +
+                  `কিস্তি: ${r.installments} টি × ${loanFormatMoney(r.installmentAmount)}`;
             const okToSave = confirm(
                 `লোন আবেদন সেভ করবেন?\n\n` +
                 `সদস্য: ${memberDisplayName} (Acc: ${memberAccNo})\n` +
                 `গ্রান্টার: ${grantor.name}\n` +
-                `ধরন: ${r.typeObj.label} | মেয়াদ: ${r.tenureObj.label}\n` +
-                `ঋণ: ${loanFormatMoney(r.principal)} | মোট: ${loanFormatMoney(r.totalPayable)}\n` +
-                `কিস্তি: ${r.installments} টি × ${loanFormatMoney(r.installmentAmount)}`
+                loanDetailLines
             );
             if (!okToSave) return;
  
@@ -7585,8 +7744,10 @@
                     date: applicationDate,
                     loanType: r.typeObj.label,
                     loanTypeKey: r.typeObj.key,
-                    loanTenure: r.tenureObj.label,
-                    tenureMonths: r.tenureObj.months,
+                    loanTenure: r.tenureObj ? r.tenureObj.label : '',
+                    tenureMonths: r.tenureObj ? r.tenureObj.months : 0,
+                    isInterestOnly: !!r.isInterestOnly,
+                    monthlyServiceCharge: r.isInterestOnly ? r.installmentAmount : 0,
                     loanAmount: r.principal,
                     serviceChargeRate: rateText,
                     serviceChargePercent: r.rate,
@@ -7596,8 +7757,8 @@
                     installmentAmount: r.installmentAmount,
                     maturityDate: r.maturityIso,
                     grantor: grantor,
-                    member: mem,
-                    nominee: nom,
+                    member: loanStripPhoto(mem),
+                    nominee: loanStripPhoto(nom),
                     createdAt: createdAtIso
                 }));
  
@@ -7622,6 +7783,7 @@
  
         function clearLoanApplicationModule() {
             activeLoanMemberRecord = null;
+            loanResetGrantorPhoto();
             const clearValue = id => {
                 const el = document.getElementById(id);
                 if (el) el.value = '';
