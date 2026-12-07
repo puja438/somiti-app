@@ -617,6 +617,8 @@
                 await renderLoanApplicationUI(formArea);
              } else if (moduleKey === 'Loan-2') {
                 await renderLoanApprovalUI(formArea);
+             } else if (moduleKey === 'Loan-3') {
+                await renderLoanDisbursementUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -8722,6 +8724,735 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             } finally {
                 isLoanAprBusy = false;
             }
+        }
+
+        // =========================================================================
+        // লোন ব্যবস্থাপনা: লোন বিতরণ (Loan-3)
+        // নির্ভরতা: Loan-1 এর কোড (loanNidKey, loanAddMonthsToIso, loanFormatMoney, LOAN_STATUS_LABELS ...)
+        // =========================================================================
+        let loanDisbRecords = [];       // সার্চে পাওয়া আবেদনগুলো
+        let loanDisbSelected = null;    // নির্বাচিত আবেদন
+        let loanDisbMemberDoc = null;   // নির্বাচিত আবেদনের সদস্যের সর্বশেষ তথ্য (members থেকে)
+        let isLoanDisbBusy = false;
+ 
+        // বিতরণ হওয়া প্রতিটি ঋণের নতুন লোন নম্বর এই সংখ্যার পর থেকে শুরু (500001, 500002 ...)
+        const LOAN_ACCOUNT_BASE = 500000;
+ 
+        function loanDisbEsc(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+ 
+        function loanDisbNo(rec) {
+            return String((rec && (rec.loanNumber || rec.id)) || '').trim();
+        }
+ 
+        function loanDisbVersion(rec) {
+            return String((rec && (rec.updatedAt || rec.createdAt)) || '');
+        }
+ 
+        function loanDisbFmtDateTime(iso) {
+            if (!iso) return '-';
+            const d = new Date(iso);
+            if (Number.isNaN(d.getTime())) return '-';
+            const dd = String(d.getDate()).padStart(2, '0');
+            const mm = String(d.getMonth() + 1).padStart(2, '0');
+            let hh = d.getHours();
+            const mi = String(d.getMinutes()).padStart(2, '0');
+            const ap = hh >= 12 ? 'PM' : 'AM';
+            hh = hh % 12 || 12;
+            return `${dd}-${mm}-${d.getFullYear()} ${String(hh).padStart(2, '0')}:${mi} ${ap}`;
+        }
+ 
+        // এডমিন সব ব্রাঞ্চ; অন্য ইউজার শুধু নিজের ব্রাঞ্চ
+        function loanDisbScope() {
+            const u = getActiveSomitiUserInfo();
+            return {
+                isAdmin: u.userId === 'admin',
+                branch: String(u.branch || '').trim(),
+                userId: u.userId || '',
+                userName: u.userName || ''
+            };
+        }
+ 
+        function loanDisbInScope(rec, scope) {
+            if (scope.isAdmin) return true;
+            return !!scope.branch && String((rec && rec.branch) || '').trim() === scope.branch;
+        }
+ 
+        // ট্রানজ্যাকশন নম্বর: TXN-তারিখ-ক্রমিক (যেমন TXN-20261206-000001)
+        function loanDisbTxnNumber(dateIso, seq) {
+            const ymd = String(dateIso || '').replace(/-/g, '');
+            return `TXN-${ymd}-${String(seq).padStart(6, '0')}`;
+        }
+ 
+        async function loanDisbMaxExistingNumber() {
+            let maxSeq = LOAN_ACCOUNT_BASE;
+            const snap = await window.getDocs(window.collection(window.db, "loan_accounts"));
+            snap.forEach(docSnap => {
+                const data = docSnap.data() || {};
+                const digits = String(data.loanAccountNumber || docSnap.id || '').replace(/\D/g, '');
+                if (digits) {
+                    const num = parseInt(digits, 10);
+                    if (!Number.isNaN(num) && num > maxSeq) maxSeq = num;
+                }
+            });
+            return maxSeq;
+        }
+ 
+        // ---------- বিতরণ: সবকিছু একটি ট্রানজেকশনে (একসাথে অনেক ইউজারেও নিরাপদ) ----------
+        //  • আবেদন এখনো "অনুমোদিত" এবং অন্য কেউ বদলায়নি কি না যাচাই
+        //  • সদস্য Active কি না যাচাই
+        //  • একই NID এ আগের বিতরণকৃত লোন পরিশোধ (Closed) না হলে আটকানো
+        //  • নতুন লোন নম্বর ও ট্রানজ্যাকশন নম্বর বরাদ্দ (ডুপ্লিকেট হয় না)
+        //  • লোন অ্যাকাউন্ট, ট্রানজ্যাকশন, আবেদনের স্ট্যাটাস ও লক একসাথে লেখা
+        async function loanDisbExecuteTx(appNo, loadedVersion, scope, runDateIso) {
+            const counterRef = window.doc(window.db, "counters", "loan_disbursement");
+ 
+            let seedLoanNo = LOAN_ACCOUNT_BASE;
+            const pre = await window.getDoc(counterRef);
+            if (!pre.exists()) {
+                seedLoanNo = await loanDisbMaxExistingNumber();
+            }
+ 
+            return await window.runTransaction(window.db, async (tx) => {
+                const appRef = window.doc(window.db, "loans", appNo);
+                const appSnap = await tx.get(appRef);
+                if (!appSnap.exists()) throw new Error('LOAN_MISSING');
+                const app = appSnap.data() || {};
+ 
+                if (!loanDisbInScope(app, scope)) throw new Error('LOAN_BRANCH');
+                if ((app.status || '') !== 'Approved') {
+                    const err = new Error('LOAN_STATUS');
+                    err.loanStatus = app.status || '';
+                    throw err;
+                }
+                if (loanDisbVersion(app) !== loadedVersion) throw new Error('LOAN_CONFLICT');
+ 
+                // সদস্য Active কি না (সর্বশেষ অবস্থা)
+                const memberSnap = await tx.get(window.doc(window.db, "members", String(app.accNumber || '').trim()));
+                if (!memberSnap.exists()) throw new Error('MEMBER_MISSING');
+                if ((memberSnap.data() || {}).status === 'Inactive') throw new Error('MEMBER_INACTIVE');
+ 
+                // একটি NID এ একটি চলমান ঋণ
+                const nidKey = loanNidKey(app.nid, app.accNumber);
+                const lockRef = window.doc(window.db, "loan_disbursed_index", nidKey);
+                const lockSnap = await tx.get(lockRef);
+                if (lockSnap.exists()) {
+                    const activeNo = String((lockSnap.data() || {}).loanAccountNumber || '').trim();
+                    if (activeNo) {
+                        const activeSnap = await tx.get(window.doc(window.db, "loan_accounts", activeNo));
+                        if (activeSnap.exists() && (activeSnap.data() || {}).status !== 'Closed') {
+                            const err = new Error('ACTIVE_LOAN');
+                            err.activeLoanNumber = activeNo;
+                            throw err;
+                        }
+                    }
+                }
+ 
+                // নতুন লোন নম্বর ও ট্রানজ্যাকশন ক্রম
+                const counterSnap = await tx.get(counterRef);
+                let lastLoan = seedLoanNo;
+                let lastTxn = 0;
+                if (counterSnap.exists()) {
+                    const c = counterSnap.data() || {};
+                    const v = parseInt(c.lastLoanNumber, 10);
+                    lastLoan = Number.isNaN(v) ? seedLoanNo : v;
+                    const t = parseInt(c.lastTxnSeq, 10);
+                    lastTxn = Number.isNaN(t) ? 0 : t;
+                }
+ 
+                let nextLoan = lastLoan + 1;
+                let accRef = window.doc(window.db, "loan_accounts", String(nextLoan));
+                let free = false;
+                for (let i = 0; i < 50; i++) {
+                    const s = await tx.get(accRef);
+                    if (!s.exists()) { free = true; break; }
+                    nextLoan += 1;
+                    accRef = window.doc(window.db, "loan_accounts", String(nextLoan));
+                }
+                if (!free) throw new Error('ফাঁকা লোন নম্বর পাওয়া যায়নি');
+ 
+                const nextTxnSeq = lastTxn + 1;
+                const loanAccountNumber = String(nextLoan);
+                const txnNumber = loanDisbTxnNumber(runDateIso, nextTxnSeq);
+                const nowIso = new Date().toISOString();
+ 
+                // মেয়াদ শেষের তারিখ: বিতরণের তারিখ + মেয়াদ (মাসিক ইন্টারেস্ট ঋণে মেয়াদ নেই)
+                const maturityIso = (!app.isInterestOnly && Number(app.tenureMonths) > 0)
+                    ? loanAddMonthsToIso(runDateIso, Number(app.tenureMonths))
+                    : '';
+ 
+                const grantorNoPhoto = Object.assign({}, app.grantor || {});
+                delete grantorNoPhoto.photoBase64;
+ 
+                // ১) বিতরণকৃত লোন অ্যাকাউন্ট
+                tx.set(accRef, {
+                    loanAccountNumber: loanAccountNumber,
+                    applicationNumber: appNo,
+                    status: 'Active',
+                    accNumber: app.accNumber || '',
+                    nid: app.nid || '',
+                    memberName: app.memberName || '',
+                    nomineeName: app.nomineeName || '',
+                    branch: app.branch || '',
+                    disbursementDate: runDateIso,
+                    disbursedAt: nowIso,
+                    disbursedByUserId: scope.userId,
+                    disbursedByUserName: scope.userName,
+                    disbursedByBranch: scope.branch,
+                    txnNumber: txnNumber,
+                    maturityDate: maturityIso,
+                    applicationDate: app.date || '',
+                    appliedByUserId: app.userId || '',
+                    appliedByUserName: app.userName || '',
+                    approvedDate: app.approvedDate || '',
+                    approvedAt: app.approvedAt || '',
+                    approvedByUserId: app.approvedByUserId || '',
+                    approvedByUserName: app.approvedByUserName || '',
+                    approvedByBranch: app.approvedByBranch || '',
+                    loanType: app.loanType || '',
+                    loanTypeKey: app.loanTypeKey || '',
+                    loanTenure: app.loanTenure || '',
+                    tenureMonths: app.tenureMonths || 0,
+                    isInterestOnly: !!app.isInterestOnly,
+                    monthlyServiceCharge: app.monthlyServiceCharge || 0,
+                    loanAmount: app.loanAmount || 0,
+                    serviceChargeRate: app.serviceChargeRate || '',
+                    serviceChargePercent: app.serviceChargePercent || 0,
+                    serviceChargeAmount: app.serviceChargeAmount || 0,
+                    totalPayable: app.totalPayable || 0,
+                    totalInstallments: app.totalInstallments || 0,
+                    installmentAmount: app.installmentAmount || 0,
+                    grantor: grantorNoPhoto,
+                    createdAt: nowIso
+                });
+ 
+                // ২) ট্রানজ্যাকশন রেকর্ড
+                tx.set(window.doc(window.db, "loan_transactions", txnNumber), {
+                    txnNumber: txnNumber,
+                    type: 'DISBURSEMENT',
+                    loanAccountNumber: loanAccountNumber,
+                    applicationNumber: appNo,
+                    accNumber: app.accNumber || '',
+                    nid: app.nid || '',
+                    memberName: app.memberName || '',
+                    amount: app.loanAmount || 0,
+                    date: runDateIso,
+                    branch: app.branch || '',
+                    userId: scope.userId,
+                    userName: scope.userName,
+                    createdAt: nowIso
+                });
+ 
+                // ৩) আবেদনের স্ট্যাটাস
+                tx.update(appRef, {
+                    status: 'Disbursed',
+                    disbursedLoanNumber: loanAccountNumber,
+                    disbursementTxnNumber: txnNumber,
+                    disbursedDate: runDateIso,
+                    disbursedAt: nowIso,
+                    disbursedByUserId: scope.userId,
+                    disbursedByUserName: scope.userName,
+                    disbursedByBranch: scope.branch,
+                    disbursedMaturityDate: maturityIso,
+                    updatedAt: nowIso
+                });
+ 
+                // ৪) কাউন্টার ও NID লক
+                tx.set(counterRef, { lastLoanNumber: nextLoan, lastTxnSeq: nextTxnSeq, updatedAt: nowIso });
+                tx.set(lockRef, { loanAccountNumber: loanAccountNumber, updatedAt: nowIso });
+ 
+                return { loanAccountNumber, txnNumber, maturityIso, nowIso };
+            });
+        }
+ 
+        function loanDisbErrorMessage(e) {
+            const msg = e && e.message;
+            if (msg === 'LOAN_CONFLICT') return 'এই আবেদনটি ইতিমধ্যে অন্য কোনো ইউজার বদলে ফেলেছেন। আবার সার্চ করে দেখুন।';
+            if (msg === 'LOAN_MISSING') return 'এই আবেদনটি আর পাওয়া যাচ্ছে না (হয়তো ডিলিট হয়ে গেছে)।';
+            if (msg === 'LOAN_BRANCH') return 'এই আবেদনটি আপনার ব্রাঞ্চের নয়!';
+            if (msg === 'LOAN_STATUS') {
+                const st = LOAN_STATUS_LABELS[e.loanStatus] || e.loanStatus || '-';
+                return `এই আবেদনের বর্তমান স্ট্যাটাস "${st}", তাই বিতরণ করা যাবে না। আবার সার্চ করে দেখুন।`;
+            }
+            if (msg === 'MEMBER_INACTIVE') return 'এই সদস্য ইনঅ্যাক্টিভ, তাই লোন বিতরণ করা যাবে না!';
+            if (msg === 'MEMBER_MISSING') return 'এই সদস্যের তথ্য পাওয়া যাচ্ছে না, তাই লোন বিতরণ করা যাবে না!';
+            if (msg === 'ACTIVE_LOAN') return `এই NID এ আগের বিতরণকৃত লোন (লোন নং: ${e.activeLoanNumber}) এখনো পরিশোধ হয়নি। পরিশোধ না হওয়া পর্যন্ত নতুন লোন বিতরণ করা যাবে না।`;
+            return 'লোন বিতরণ করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + (msg || '');
+        }
+ 
+        // ---------- সার্চ (সরাসরি ডকুমেন্ট খুঁজে, পুরো কালেকশন পড়তে হয় না) ----------
+        async function loanDisbLookupToken(token) {
+            const t = loanBanglaDigitsToEnglish(token).trim();
+            const found = new Map();
+            if (!t) return [];
+ 
+            const addApp = async (no) => {
+                const n = String(no || '').trim();
+                if (!n || found.has(n)) return;
+                const s = await window.getDoc(window.doc(window.db, "loans", n));
+                if (s.exists()) found.set(n, Object.assign({ id: n }, s.data()));
+            };
+            const addViaNidKey = async (key) => {
+                if (!key) return;
+                const s = await window.getDoc(window.doc(window.db, "loan_nid_index", key));
+                if (s.exists()) await addApp((s.data() || {}).loanNumber);
+            };
+ 
+            // ১) আবেদনের লোন নম্বর
+            await addApp(t);
+            // ২) বিতরণকৃত নতুন লোন নম্বর
+            const acc = await window.getDoc(window.doc(window.db, "loan_accounts", t));
+            if (acc.exists()) await addApp((acc.data() || {}).applicationNumber);
+            // ৩) NID
+            await addViaNidKey(loanNidKey(t, ''));
+            // ৪) সদস্যের অ্যাকাউন্ট নম্বর
+            const mem = await window.getDoc(window.doc(window.db, "members", t));
+            if (mem.exists()) {
+                const md = mem.data() || {};
+                const nid = (md.member && md.member.nid) || md.nid || '';
+                await addViaNidKey(loanNidKey(nid, t));
+            }
+ 
+            // কিছু না পেলে শেষ উপায়: পুরো কালেকশন স্ক্যান
+            if (found.size === 0) {
+                const snap = await window.getDocs(window.collection(window.db, "loans"));
+                snap.forEach(d => {
+                    const data = d.data() || {};
+                    const a = loanBanglaDigitsToEnglish(String(data.accNumber || '')).trim();
+                    const n = loanBanglaDigitsToEnglish(String(data.nid || '')).trim();
+                    if (a === t || n === t) found.set(d.id, Object.assign({ id: d.id }, data));
+                });
+            }
+            return Array.from(found.values());
+        }
+ 
+        function loanDisbSortRecords(list) {
+            return list.sort((a, b) => {
+                const da = String(a.date || '');
+                const db = String(b.date || '');
+                if (da !== db) return da < db ? 1 : -1;
+                return (parseInt(loanDisbNo(b), 10) || 0) - (parseInt(loanDisbNo(a), 10) || 0);
+            });
+        }
+ 
+        async function loanDisbSearch() {
+            if (isLoanDisbBusy) return;
+            const query = (document.getElementById('loanDisbSearchInput').value || '').trim();
+            if (!query) {
+                alert('অনুগ্রহ করে অ্যাকাউন্ট নম্বর, NID অথবা লোন নম্বর লিখুন!');
+                return;
+            }
+            const scope = loanDisbScope();
+            if (!scope.isAdmin && !scope.branch) {
+                alert('আপনার ইউজারে কোনো ব্রাঞ্চ সেট করা নেই, তাই লোন দেখানো যাচ্ছে না। এডমিনকে জানান।');
+                return;
+            }
+ 
+            isLoanDisbBusy = true;
+            const btn = document.getElementById('loanDisbSearchBtn');
+            const orig = btn ? btn.innerText : 'সার্চ';
+            if (btn) { btn.disabled = true; btn.innerText = 'খোঁজা হচ্ছে...'; }
+            try {
+                const tokens = Array.from(new Set(
+                    loanBanglaDigitsToEnglish(query).split(/[\s,;،।]+/).map(t => t.trim()).filter(Boolean)
+                ));
+                const map = new Map();
+                const notFound = [];
+                for (const tok of tokens) {
+                    const list = (await loanDisbLookupToken(tok)).filter(r => loanDisbInScope(r, scope));
+                    if (list.length === 0) notFound.push(tok);
+                    list.forEach(r => map.set(loanDisbNo(r), r));
+                }
+                loanDisbRecords = loanDisbSortRecords(Array.from(map.values()));
+                loanDisbSelected = null;
+                loanDisbMemberDoc = null;
+                loanDisbRenderDetail();
+                loanDisbRenderTable();
+ 
+                if (loanDisbRecords.length === 0) {
+                    alert('এই তথ্য দিয়ে আপনার ব্রাঞ্চে কোনো লোন আবেদন পাওয়া যায়নি!');
+                    return;
+                }
+                const approved = loanDisbRecords.filter(r => (r.status || '') === 'Approved');
+                if (loanDisbRecords.length === 1) {
+                    await loanDisbSelect(loanDisbNo(loanDisbRecords[0]));
+                } else if (approved.length === 1) {
+                    await loanDisbSelect(loanDisbNo(approved[0]));
+                }
+                if (notFound.length > 0) {
+                    alert('এগুলোতে কোনো আবেদন পাওয়া যায়নি: ' + notFound.join(', '));
+                }
+            } catch (e) {
+                console.error(e);
+                alert('সার্চ করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+            } finally {
+                isLoanDisbBusy = false;
+                if (btn) { btn.disabled = false; btn.innerText = orig; }
+            }
+        }
+ 
+        // ---------- UI ----------
+        function loanDisbStatusBadge(status) {
+            const label = LOAN_STATUS_LABELS[status] || status || '-';
+            let style = 'background:#e2e8f0; color:#334155;';
+            if (status === 'Pending') style = 'background:#fef3c7; color:#92400e;';
+            else if (status === 'Approved') style = 'background:#dbeafe; color:#1d4ed8;';
+            else if (status === 'Disbursed' || status === 'Active') style = 'background:#dcfce7; color:#15803d;';
+            else if (status === 'Rejected') style = 'background:#fee2e2; color:#b91c1c;';
+            return `<span style="${style} padding:3px 10px; border-radius:12px; font-size:12px; font-weight:bold; white-space:nowrap;">${loanDisbEsc(label)}</span>`;
+        }
+ 
+        function loanDisbInputHtml(id, label, type) {
+            return `
+                <div>
+                    <label for="${id}" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="${type || 'text'}" id="${id}" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                </div>`;
+        }
+ 
+        function loanDisbTile(label, value, tone) {
+            let bg = '#f8fafc', border = '#e2e8f0', color = '#0f172a';
+            if (tone === 'green') { bg = '#f0fdf4'; border = '#bbf7d0'; color = '#15803d'; }
+            else if (tone === 'blue') { bg = '#eff6ff'; border = '#bfdbfe'; color = '#1d4ed8'; }
+            else if (tone === 'amber') { bg = '#fffbeb'; border = '#fde68a'; color = '#92400e'; }
+            return `
+                <div style="background:${bg}; border:1px solid ${border}; border-radius:8px; padding:10px 12px;">
+                    <div style="font-size:12px; color:#64748b; margin-bottom:4px;">${label}</div>
+                    <div style="font-size:15px; font-weight:bold; color:${color}; word-break:break-word;">${value === '' || value === undefined || value === null ? '-' : value}</div>
+                </div>`;
+        }
+ 
+        function loanDisbSection(title, tilesHtml, borderColor) {
+            return `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid ${borderColor || '#cbd5e1'}; margin-bottom:18px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                    <h4 style="margin:0 0 14px; color:#1e3c72; font-size:16px;">${title}</h4>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">${tilesHtml}</div>
+                </div>`;
+        }
+ 
+        async function renderLoanDisbursementUI(container) {
+            loanDisbRecords = [];
+            loanDisbSelected = null;
+            loanDisbMemberDoc = null;
+ 
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <!-- মডিউল হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">লোন ব্যবস্থাপনা — লোন বিতরণ</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">অনুমোদিত লোন আবেদন খুঁজে Active সদস্যকে লোন বিতরণ করুন (একটি NID এ পরিশোধ না হওয়া পর্যন্ত একটিই লোন)</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">LOAN DISBURSEMENT</span>
+                    </div>
+ 
+                    <!-- বিতরণকারী ইউজারের তথ্য -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 18px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">বিতরণকারী ইউজারের তথ্য</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px;">
+                            ${loanDisbInputHtml('loanDisbUserId', 'ইউজার আইডি:')}
+                            ${loanDisbInputHtml('loanDisbUserName', 'ইউজার নাম:')}
+                            ${loanDisbInputHtml('loanDisbUserBranch', 'ব্রাঞ্চ:')}
+                            ${loanDisbInputHtml('loanDisbRunDate', 'বিতরণের তারিখ (রানিং ডেট):', 'date')}
+                        </div>
+                    </div>
+ 
+                    <!-- সার্চ বার -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 18px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                        <label for="loanDisbSearchInput" style="font-weight: bold; color: #1e3c72;">Acc নং / NID / লোন নং:</label>
+                        <input type="text" id="loanDisbSearchInput" placeholder="অ্যাকাউন্ট নম্বর, NID বা লোন নম্বর লিখুন..." style="flex: 1; min-width: 230px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                        <button type="button" id="loanDisbSearchBtn" onclick="loanDisbSearch()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">সার্চ</button>
+                        <button type="button" onclick="loanDisbClear()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">ক্লিয়ার</button>
+                    </div>
+ 
+                    <!-- সার্চের ফলাফল তালিকা -->
+                    <div id="loanDisbListWrap" style="display: none; background: #ffffff; padding: 16px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 20px;">
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table style="min-width: 1100px; border-collapse: collapse; font-size: 13px;">
+                                <thead>
+                                    <tr>
+                                        <th>আবেদন নং</th>
+                                        <th>আবেদনের তারিখ</th>
+                                        <th>সদস্য Acc নং</th>
+                                        <th>NID</th>
+                                        <th>সদস্যের নাম</th>
+                                        <th>ধরন</th>
+                                        <th>ঋণের পরিমাণ</th>
+                                        <th>অনুমোদনকারী</th>
+                                        <th>স্ট্যাটাস</th>
+                                        <th>বিতরণকৃত লোন নং</th>
+                                        <th>অ্যাকশন</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="loanDisbTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+ 
+                    <!-- নির্বাচিত আবেদনের সম্পূর্ণ তথ্য ও বিতরণ -->
+                    <div id="loanDisbDetail"></div>
+                </div>
+            `;
+ 
+            const u = getActiveSomitiUserInfo();
+            document.getElementById('loanDisbUserId').value = u.userId;
+            document.getElementById('loanDisbUserName').value = u.userName;
+            document.getElementById('loanDisbUserBranch').value = u.userId === 'admin' ? 'সকল ব্রাঞ্চ' : u.branch;
+            document.getElementById('loanDisbRunDate').value = loanTodayLocalIso();
+        }
+ 
+        function loanDisbRenderTable() {
+            const wrap = document.getElementById('loanDisbListWrap');
+            const tbody = document.getElementById('loanDisbTableBody');
+            if (!wrap || !tbody) return;
+            if (loanDisbRecords.length === 0) {
+                wrap.style.display = 'none';
+                tbody.innerHTML = '';
+                return;
+            }
+            wrap.style.display = 'block';
+            const activeNo = loanDisbSelected ? loanDisbNo(loanDisbSelected) : '';
+            let html = '';
+            loanDisbRecords.forEach(r => {
+                const no = loanDisbNo(r);
+                html += `
+                    <tr style="${no === activeNo ? 'background-color: #fff8db;' : ''}">
+                        <td style="font-weight:bold; color:#1e3c72;">${loanDisbEsc(no)}</td>
+                        <td>${loanDisbEsc(loanFormatDateDisplay(r.date)) || '-'}</td>
+                        <td style="font-weight:bold;">${loanDisbEsc(r.accNumber) || '-'}</td>
+                        <td>${loanDisbEsc(r.nid) || '-'}</td>
+                        <td style="font-weight:bold;">${loanDisbEsc(r.memberName) || '-'}</td>
+                        <td>${loanDisbEsc(r.loanType) || '-'}</td>
+                        <td style="font-weight:bold;">${loanFormatMoney(r.loanAmount)}</td>
+                        <td>${loanDisbEsc(r.approvedByUserName) || '-'}</td>
+                        <td>${loanDisbStatusBadge(r.status)}</td>
+                        <td style="font-weight:bold; color:#15803d;">${loanDisbEsc(r.disbursedLoanNumber) || '-'}</td>
+                        <td>
+                            <button type="button" onclick="loanDisbSelect('${loanDisbEsc(no)}')" style="padding:6px 14px; background:#1e3c72; color:white; border:none; border-radius:6px; cursor:pointer; font-weight:bold;">নির্বাচন</button>
+                        </td>
+                    </tr>`;
+            });
+            tbody.innerHTML = html;
+        }
+ 
+        async function loanDisbSelect(appNo) {
+            const rec = loanDisbRecords.find(r => loanDisbNo(r) === String(appNo).trim());
+            if (!rec) return;
+            loanDisbSelected = rec;
+            loanDisbMemberDoc = null;
+            loanDisbRenderTable();
+            loanDisbRenderDetail();   // প্রথমে সদস্যের তথ্য ছাড়াই দেখায়
+ 
+            // সদস্যের সর্বশেষ তথ্য ও স্ট্যাটাস (সরাসরি members থেকে)
+            try {
+                const s = await window.getDoc(window.doc(window.db, "members", String(rec.accNumber || '').trim()));
+                if (loanDisbSelected && loanDisbNo(loanDisbSelected) === loanDisbNo(rec)) {
+                    loanDisbMemberDoc = s.exists() ? Object.assign({ id: s.id, accNumber: s.id }, s.data()) : { missing: true };
+                    loanDisbRenderDetail();
+                }
+            } catch (e) {
+                console.error(e);
+            }
+        }
+ 
+        function loanDisbRenderDetail() {
+            const box = document.getElementById('loanDisbDetail');
+            if (!box) return;
+            const rec = loanDisbSelected;
+            if (!rec) {
+                box.innerHTML = '';
+                return;
+            }
+ 
+            const status = rec.status || '';
+            const gr = rec.grantor || {};
+            const runDate = (document.getElementById('loanDisbRunDate')?.value || '').trim() || loanTodayLocalIso();
+            const isInterestOnly = !!rec.isInterestOnly;
+ 
+            // সদস্য ও নমিনির সম্পূর্ণ তথ্য
+            let memberRecord;
+            if (loanDisbMemberDoc && !loanDisbMemberDoc.missing) {
+                memberRecord = loanDisbMemberDoc;
+            } else {
+                memberRecord = { id: rec.accNumber, accNumber: rec.accNumber, status: 'Active', member: rec.member || {}, nominee: rec.nominee || {} };
+            }
+            const memberInactive = !!(loanDisbMemberDoc && !loanDisbMemberDoc.missing && loanDisbMemberDoc.status === 'Inactive');
+            const memberMissing = !!(loanDisbMemberDoc && loanDisbMemberDoc.missing);
+ 
+            // ১) সদস্য/নমিনি
+            let html = `<div style="margin-bottom:18px;">${buildDepositMemberNomineeCardHtml(memberRecord)}</div>`;
+ 
+            // ২) গ্রান্টার
+            const grPhoto = gr.photoBase64
+                ? `<img src="${gr.photoBase64}" alt="Grantor Photo" style="width:100px; height:118px; object-fit:cover; border-radius:8px; border:2px solid #1e3c72;">`
+                : `<div style="width:100px; height:118px; border-radius:8px; border:2px dashed #cbd5e1; display:flex; align-items:center; justify-content:center; color:#94a3b8; font-size:12px; text-align:center;">ছবি নেই</div>`;
+            html += `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:18px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                    <h4 style="margin:0 0 14px; color:#1e3c72; font-size:16px;">গ্রান্টারের তথ্য</h4>
+                    <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:flex-start;">
+                        <div>${grPhoto}</div>
+                        <div style="flex:1; min-width:260px; display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">
+                            ${loanDisbTile('নাম', loanDisbEsc(gr.name))}
+                            ${loanDisbTile('পিতা / স্বামীর নাম', loanDisbEsc(gr.fatherName))}
+                            ${loanDisbTile('NID', loanDisbEsc(gr.nid))}
+                            ${loanDisbTile('মোবাইল', loanDisbEsc(gr.mobile))}
+                            ${loanDisbTile('পেশা', loanDisbEsc(gr.occupation))}
+                            ${loanDisbTile('সদস্যের সাথে সম্পর্ক', loanDisbEsc(gr.relation))}
+                            ${loanDisbTile('ঠিকানা', loanDisbEsc(gr.address))}
+                        </div>
+                    </div>
+                </div>`;
+ 
+            // ৩) আবেদন ও অনুমোদনের তথ্য
+            html += loanDisbSection('আবেদন ও অনুমোদনের তথ্য',
+                loanDisbTile('আবেদন নং', loanDisbEsc(loanDisbNo(rec)), 'blue') +
+                loanDisbTile('আবেদনের তারিখ', loanDisbEsc(loanFormatDateDisplay(rec.date))) +
+                loanDisbTile('আবেদনকারী ইউজার', loanDisbEsc(`${rec.userName || '-'} (${rec.userId || '-'})`)) +
+                loanDisbTile('আবেদনের ব্রাঞ্চ', loanDisbEsc(rec.branch)) +
+                loanDisbTile('অনুমোদনকারী ইউজার', loanDisbEsc(rec.approvedByUserName ? `${rec.approvedByUserName} (${rec.approvedByUserId || '-'})` : '-'), 'green') +
+                loanDisbTile('অনুমোদনকারীর ব্রাঞ্চ', loanDisbEsc(rec.approvedByBranch), 'green') +
+                loanDisbTile('অনুমোদনের তারিখ', loanDisbEsc(rec.approvedDate ? loanFormatDateDisplay(rec.approvedDate) : '-'), 'green') +
+                loanDisbTile('অনুমোদনের সময়', loanDisbEsc(loanDisbFmtDateTime(rec.approvedAt)), 'green') +
+                (rec.updatedByUserName ? loanDisbTile('সর্বশেষ এডিট করেছেন', loanDisbEsc(rec.updatedByUserName)) : '') +
+                loanDisbTile('বর্তমান স্ট্যাটাস', loanDisbStatusBadge(status)),
+                '#bbf7d0');
+ 
+            // ৪) ঋণের অনুমোদিত তথ্য
+            const termTiles = isInterestOnly
+                ? loanDisbTile('ঋণের ধরন', loanDisbEsc(rec.loanType)) +
+                  loanDisbTile('ঋণের পরিমাণ', loanFormatMoney(rec.loanAmount), 'blue') +
+                  loanDisbTile('মাসিক সার্ভিস চার্জ হার', loanDisbEsc(rec.serviceChargeRate ? rec.serviceChargeRate + '%' : '')) +
+                  loanDisbTile('প্রতি মাসে প্রদেয় সার্ভিস চার্জ', loanFormatMoney(rec.monthlyServiceCharge || rec.installmentAmount), 'green') +
+                  loanDisbTile('মেয়াদ / কিস্তি', 'প্রযোজ্য নয়')
+                : loanDisbTile('ঋণের ধরন', loanDisbEsc(rec.loanType)) +
+                  loanDisbTile('মেয়াদ', loanDisbEsc(rec.loanTenure)) +
+                  loanDisbTile('ঋণের পরিমাণ', loanFormatMoney(rec.loanAmount), 'blue') +
+                  loanDisbTile('সার্ভিস চার্জ হার', loanDisbEsc(rec.serviceChargeRate ? rec.serviceChargeRate + '%' : '')) +
+                  loanDisbTile('সার্ভিস চার্জের পরিমাণ', loanFormatMoney(rec.serviceChargeAmount)) +
+                  loanDisbTile('মূল টাকা ও সার্ভিস চার্জসহ মোট', loanFormatMoney(rec.totalPayable), 'green') +
+                  loanDisbTile('কিস্তির সংখ্যা', `${rec.totalInstallments || 0} টি`) +
+                  loanDisbTile('প্রতি কিস্তির পরিমাণ', loanFormatMoney(rec.installmentAmount), 'green');
+            html += loanDisbSection('অনুমোদিত ঋণের তথ্য', termTiles);
+ 
+            // ৫) বিতরণ
+            const isDisbursed = status === 'Disbursed' || status === 'Active' || status === 'Closed';
+            let disbTiles;
+            if (isDisbursed && rec.disbursedLoanNumber) {
+                disbTiles =
+                    loanDisbTile('নতুন লোন নং', loanDisbEsc(rec.disbursedLoanNumber), 'green') +
+                    loanDisbTile('ট্রানজ্যাকশন নং', loanDisbEsc(rec.disbursementTxnNumber), 'green') +
+                    loanDisbTile('বিতরণের তারিখ', loanDisbEsc(loanFormatDateDisplay(rec.disbursedDate))) +
+                    loanDisbTile('বিতরণের সময়', loanDisbEsc(loanDisbFmtDateTime(rec.disbursedAt))) +
+                    loanDisbTile('বিতরণকারী ইউজার', loanDisbEsc(rec.disbursedByUserName ? `${rec.disbursedByUserName} (${rec.disbursedByUserId || '-'})` : '-')) +
+                    loanDisbTile('বিতরণকৃত টাকা', loanFormatMoney(rec.loanAmount), 'blue') +
+                    loanDisbTile('মেয়াদ শেষের তারিখ', loanDisbEsc(rec.disbursedMaturityDate ? loanFormatDateDisplay(rec.disbursedMaturityDate) : 'প্রযোজ্য নয়'));
+            } else {
+                const maturityIso = (!isInterestOnly && Number(rec.tenureMonths) > 0) ? loanAddMonthsToIso(runDate, Number(rec.tenureMonths)) : '';
+                disbTiles =
+                    loanDisbTile('নতুন লোন নং', 'বিতরণের পর অটো হবে', 'amber') +
+                    loanDisbTile('ট্রানজ্যাকশন নং', 'বিতরণের পর অটো হবে', 'amber') +
+                    loanDisbTile('বিতরণের তারিখ (রানিং ডেট)', loanDisbEsc(loanFormatDateDisplay(runDate))) +
+                    loanDisbTile('বিতরণযোগ্য টাকা', loanFormatMoney(rec.loanAmount), 'blue') +
+                    loanDisbTile('মেয়াদ শেষের তারিখ', loanDisbEsc(maturityIso ? loanFormatDateDisplay(maturityIso) : 'প্রযোজ্য নয়'));
+            }
+            html += loanDisbSection(isDisbursed ? 'বিতরণের তথ্য (বিতরণ সম্পন্ন)' : 'বিতরণ', disbTiles, isDisbursed ? '#bbf7d0' : '#1e3c72');
+ 
+            // বার্তা ও বাটন
+            let notice = '';
+            let canDisburse = false;
+            if (status === 'Approved') {
+                if (memberMissing) notice = 'এই সদস্যের তথ্য পাওয়া যাচ্ছে না, তাই লোন বিতরণ করা যাবে না।';
+                else if (memberInactive) notice = 'এই সদস্য ইনঅ্যাক্টিভ, তাই লোন বিতরণ করা যাবে না।';
+                else canDisburse = true;
+            } else if (status === 'Pending') {
+                notice = 'এই আবেদন এখনো অনুমোদন হয়নি। আগে "লোন অনুমোদন" থেকে অনুমোদন করুন।';
+            } else if (!isDisbursed) {
+                notice = `এই আবেদনের স্ট্যাটাস "${LOAN_STATUS_LABELS[status] || status}", তাই বিতরণ করা যাবে না।`;
+            }
+ 
+            if (notice) {
+                html += `<div style="margin-bottom:18px; padding:12px 16px; background:#fef2f2; border:1px solid #fecaca; border-left:5px solid #dc2626; border-radius:8px; color:#991b1b; font-weight:bold;">${loanDisbEsc(notice)}</div>`;
+            }
+            html += `
+                <div style="display:flex; justify-content:flex-end; gap:12px; flex-wrap:wrap;">
+                    <button type="button" onclick="loanDisbClear()" style="padding:12px 22px; background:#6c757d; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">ক্লিয়ার</button>
+                    ${canDisburse ? `<button type="button" id="loanDisbRunBtn" onclick="loanDisbRun()" style="padding:12px 32px; background:#28a745; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold; font-size:16px;">লোন বিতরণ করুন</button>` : ''}
+                </div>`;
+ 
+            box.innerHTML = html;
+        }
+ 
+        async function loanDisbRun() {
+            if (isLoanDisbBusy) return;
+            const rec = loanDisbSelected;
+            if (!rec) {
+                alert('প্রথমে সার্চ করে একটি অনুমোদিত আবেদন নির্বাচন করুন!');
+                return;
+            }
+            if ((rec.status || '') !== 'Approved') {
+                alert('শুধু "অনুমোদিত" আবেদনের লোন বিতরণ করা যায়।');
+                return;
+            }
+            if (!loanDisbMemberDoc || loanDisbMemberDoc.missing || loanDisbMemberDoc.status === 'Inactive') {
+                alert('সদস্য Active কি না যাচাই করা যায়নি বা সদস্য ইনঅ্যাক্টিভ। আবার নির্বাচন করুন।');
+                return;
+            }
+ 
+            const scope = loanDisbScope();
+            const runDate = (document.getElementById('loanDisbRunDate').value || '').trim() || loanTodayLocalIso();
+            const ok = confirm(
+                `লোন বিতরণ করবেন?\n\n` +
+                `সদস্য: ${rec.memberName || '-'} (Acc: ${rec.accNumber || '-'})\n` +
+                `আবেদন নং: ${loanDisbNo(rec)}\n` +
+                `ধরন: ${rec.loanType || '-'}\n` +
+                `বিতরণের টাকা: ${loanFormatMoney(rec.loanAmount)}\n` +
+                `বিতরণের তারিখ: ${loanFormatDateDisplay(runDate)}`
+            );
+            if (!ok) return;
+ 
+            isLoanDisbBusy = true;
+            const btn = document.getElementById('loanDisbRunBtn');
+            if (btn) { btn.disabled = true; btn.innerText = 'বিতরণ হচ্ছে...'; }
+            try {
+                const res = await loanDisbExecuteTx(loanDisbNo(rec), loanDisbVersion(rec), scope, runDate);
+                Object.assign(rec, {
+                    status: 'Disbursed',
+                    disbursedLoanNumber: res.loanAccountNumber,
+                    disbursementTxnNumber: res.txnNumber,
+                    disbursedDate: runDate,
+                    disbursedAt: res.nowIso,
+                    disbursedByUserId: scope.userId,
+                    disbursedByUserName: scope.userName,
+                    disbursedByBranch: scope.branch,
+                    disbursedMaturityDate: res.maturityIso,
+                    updatedAt: res.nowIso
+                });
+                loanDisbRenderTable();
+                loanDisbRenderDetail();
+                alert(`লোন সফলভাবে বিতরণ হয়েছে!\nনতুন লোন নং: ${res.loanAccountNumber}\nট্রানজ্যাকশন নং: ${res.txnNumber}`);
+            } catch (e) {
+                console.error(e);
+                alert(loanDisbErrorMessage(e));
+            } finally {
+                isLoanDisbBusy = false;
+                const b2 = document.getElementById('loanDisbRunBtn');
+                if (b2) { b2.disabled = false; b2.innerText = 'লোন বিতরণ করুন'; }
+            }
+        }
+ 
+        function loanDisbClear() {
+            loanDisbRecords = [];
+            loanDisbSelected = null;
+            loanDisbMemberDoc = null;
+            const searchEl = document.getElementById('loanDisbSearchInput');
+            if (searchEl) searchEl.value = '';
+            const runDateEl = document.getElementById('loanDisbRunDate');
+            if (runDateEl) runDateEl.value = loanTodayLocalIso();
+            loanDisbRenderTable();
+            loanDisbRenderDetail();
         }
 
         // =========================================================================
