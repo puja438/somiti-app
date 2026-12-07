@@ -619,6 +619,8 @@
                 await renderLoanApprovalUI(formArea);
              } else if (moduleKey === 'Loan-3') {
                 await renderLoanDisbursementUI(formArea);
+             } else if (moduleKey === 'Loan-4') {
+                await renderLoanerListUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -9453,6 +9455,682 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             if (runDateEl) runDateEl.value = loanTodayLocalIso();
             loanDisbRenderTable();
             loanDisbRenderDetail();
+        }
+        // =========================================================================
+        // লোন ব্যবস্থাপনা: লোনার লিস্ট (Loan-4)
+        // নির্ভরতা: Loan-1 এর কোড (loanFormatMoney, loanFormatDateDisplay, loanBanglaDigitsToEnglish, loanTodayLocalIso)
+        // ডাটা: loan_accounts (Loan-3 এ বিতরণকৃত লোন)
+        // =========================================================================
+        let loanListAll = [];          // ইউজারের ব্রাঞ্চের সব বিতরণকৃত লোন
+        let loanListSearchRec = null;  // সার্চে পাওয়া একটি লোন (না থাকলে null)
+        let loanListSearchNote = '';
+        let loanListSelected = null;
+        let isLoanListBusy = false;
+ 
+        // ইউজারের ব্রাঞ্চ "সব ব্রাঞ্চ / সকল ব্রাঞ্চ / All Branch" লেখা থাকলে সব ব্রাঞ্চ দেখতে পারবে
+        const LOAN_LIST_ALL_BRANCH_RE = /^\s*(সব|সকল)\s*ব্রাঞ্চ\s*$|^\s*all\s*branch(es)?\s*$/i;
+ 
+        function loanListEsc(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+ 
+        function loanListMoney(num) {
+            return (Number(num) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        }
+ 
+        function loanListDate(iso) {
+            return iso ? loanFormatDateDisplay(iso) : '-';
+        }
+ 
+        function loanListDateTime(iso) {
+            if (!iso) return '-';
+            const d = new Date(iso);
+            if (Number.isNaN(d.getTime())) return '-';
+            const dd = String(d.getDate()).padStart(2, '0');
+            const mm = String(d.getMonth() + 1).padStart(2, '0');
+            let hh = d.getHours();
+            const mi = String(d.getMinutes()).padStart(2, '0');
+            const ap = hh >= 12 ? 'PM' : 'AM';
+            hh = hh % 12 || 12;
+            return `${dd}-${mm}-${d.getFullYear()} ${String(hh).padStart(2, '0')}:${mi} ${ap}`;
+        }
+ 
+        function loanListNo(rec) {
+            return String((rec && (rec.loanAccountNumber || rec.id)) || '').trim();
+        }
+ 
+        function loanListIsClosed(rec) {
+            return (rec && rec.status) === 'Closed';
+        }
+ 
+        function loanListStatusLabel(rec) {
+            return loanListIsClosed(rec) ? 'পরিশোধিত' : 'চলমান';
+        }
+ 
+        function loanListUserText(name, id) {
+            if (!name && !id) return '-';
+            return id ? `${name || '-'} (${id})` : name;
+        }
+ 
+        // ---------- ব্রাঞ্চ ভিত্তিক সীমা ----------
+        function loanListScope() {
+            const u = getActiveSomitiUserInfo();
+            const branch = String(u.branch || '').trim();
+            return {
+                isAll: u.userId === 'admin' || LOAN_LIST_ALL_BRANCH_RE.test(branch),
+                branch: branch,
+                userId: u.userId || '',
+                userName: u.userName || ''
+            };
+        }
+ 
+        function loanListInScope(rec, scope) {
+            if (scope.isAll) return true;
+            return !!scope.branch && String((rec && rec.branch) || '').trim() === scope.branch;
+        }
+ 
+        function loanListSort(arr) {
+            return arr.sort((a, b) => {
+                const da = String(a.disbursementDate || '');
+                const db = String(b.disbursementDate || '');
+                if (da !== db) return da < db ? 1 : -1;
+                return (parseInt(loanListNo(b), 10) || 0) - (parseInt(loanListNo(a), 10) || 0);
+            });
+        }
+ 
+        // ডাটা আনা: query/where চালু থাকলে শুধু নিজের ব্রাঞ্চের ডকুমেন্ট পড়ে, না থাকলে সব পড়ে ফিল্টার করে
+        async function loanListFetch(scope) {
+            if (!scope.isAll && !scope.branch) return null;
+            let snap;
+            if (!scope.isAll && window.query && window.where) {
+                snap = await window.getDocs(window.query(
+                    window.collection(window.db, "loan_accounts"),
+                    window.where("branch", "==", scope.branch)
+                ));
+            } else {
+                snap = await window.getDocs(window.collection(window.db, "loan_accounts"));
+            }
+            const arr = [];
+            snap.forEach(d => {
+                const rec = Object.assign({ id: d.id }, d.data());
+                if (loanListInScope(rec, scope)) arr.push(rec);
+            });
+            return loanListSort(arr);
+        }
+ 
+        // ---------- সার্চ: শুধু একটি লোন ----------
+        // লোন নং / আবেদন নং / ট্রানজ্যাকশন নং দিলে ঠিক সেটি; Acc নং বা NID দিলে চলমান লোন (না থাকলে সর্বশেষটি)
+        function loanListFindOne(records, rawToken) {
+            const t = loanBanglaDigitsToEnglish(rawToken).trim();
+            if (!t) return null;
+ 
+            const byNo = records.find(r =>
+                String(r.loanAccountNumber || r.id) === t ||
+                String(r.applicationNumber || '') === t ||
+                String(r.txnNumber || '').toUpperCase() === t.toUpperCase()
+            );
+            if (byNo) return { rec: byNo, others: 0 };
+ 
+            const cand = records.filter(r =>
+                loanBanglaDigitsToEnglish(String(r.accNumber || '')).trim() === t ||
+                loanBanglaDigitsToEnglish(String(r.nid || '')).trim() === t
+            );
+            if (cand.length === 0) return null;
+            const sorted = loanListSort(cand.slice());
+            const active = sorted.filter(r => !loanListIsClosed(r));
+            return { rec: active.length > 0 ? active[0] : sorted[0], others: cand.length - 1 };
+        }
+ 
+        function loanListGetDisplay() {
+            if (loanListSearchRec) return [loanListSearchRec];
+            const f = (document.getElementById('loanListFilter')?.value || '').trim();
+            if (f === 'Active') return loanListAll.filter(r => !loanListIsClosed(r));
+            if (f === 'Closed') return loanListAll.filter(r => loanListIsClosed(r));
+            return loanListAll;
+        }
+ 
+        function loanListFilterLabel() {
+            if (loanListSearchRec) return 'সার্চ ফলাফল';
+            const f = (document.getElementById('loanListFilter')?.value || '').trim();
+            if (f === 'Active') return 'চলমান লোন';
+            if (f === 'Closed') return 'পরিশোধকৃত লোন';
+            return 'সব লোন';
+        }
+ 
+        // ---------- তালিকার কলাম (স্ক্রিন ও প্রিন্টে একই) ----------
+        // প্রতিটি ঘরে একাধিক লাইন থাকতে পারে; ঘর লেখার মাপ অনুযায়ী ছোট-বড় হয়
+        const LOAN_LIST_COLUMNS = [
+            { h: 'ক্রম', cell: (r, i) => [String(i + 1)] },
+            { h: 'লোন নং<br>আবেদন নং', cell: r => [`<b>${loanListEsc(loanListNo(r))}</b>`, loanListEsc(r.applicationNumber || '-')] },
+            { h: 'ট্রানজ্যাকশন নং', cell: r => [loanListEsc(r.txnNumber || '-')] },
+            { h: 'Acc নং<br>NID', cell: r => [`<b>${loanListEsc(r.accNumber || '-')}</b>`, loanListEsc(r.nid || '-')] },
+            { h: 'লোনারের তথ্য', cell: r => [
+                `<b>${loanListEsc(r.memberName || '-')}</b>`,
+                `পিতা/স্বামী: ${loanListEsc(r.memberFatherName || '-')}`,
+                `মোবাইল: ${loanListEsc(r.memberMobile || '-')}`
+            ] },
+            { h: 'ঠিকানা', wrap: true, cell: r => [loanListEsc(r.memberAddress || '-')] },
+            { h: 'ঋণের ধরন<br>মেয়াদ', cell: r => [
+                loanListEsc(r.loanType || '-'),
+                r.isInterestOnly ? 'মেয়াদ নেই' : loanListEsc(r.loanTenure || '-')
+            ] },
+            { h: 'ঋণের পরিমাণ', cell: r => [`<b>${loanListMoney(r.loanAmount)}</b>`] },
+            { h: 'সার্ভিস চার্জ', cell: r => [
+                `হার: ${loanListEsc(r.serviceChargeRate || r.serviceChargePercent || '-')}%`,
+                r.isInterestOnly
+                    ? `মাসিক: ${loanListMoney(r.monthlyServiceCharge || r.installmentAmount)}`
+                    : `পরিমাণ: ${loanListMoney(r.serviceChargeAmount)}`
+            ] },
+            { h: 'মোট পরিশোধযোগ্য', cell: r => [r.isInterestOnly ? '-' : `<b>${loanListMoney(r.totalPayable)}</b>`] },
+            { h: 'কিস্তি', cell: r => r.isInterestOnly
+                ? ['কিস্তি নেই']
+                : [`${r.totalInstallments || 0} টি`, `প্রতি কিস্তি: ${loanListMoney(r.installmentAmount)}`] },
+            { h: 'আবেদন<br>ইউজার / তারিখ', cell: r => [loanListEsc(loanListUserText(r.appliedByUserName, r.appliedByUserId)), loanListDate(r.applicationDate)] },
+            { h: 'অনুমোদন<br>ইউজার / তারিখ', cell: r => [loanListEsc(loanListUserText(r.approvedByUserName, r.approvedByUserId)), loanListDate(r.approvedDate)] },
+            { h: 'বিতরণ<br>ইউজার / তারিখ', cell: r => [loanListEsc(loanListUserText(r.disbursedByUserName, r.disbursedByUserId)), loanListDate(r.disbursementDate)] },
+            { h: 'মেয়াদ শেষ', cell: r => [r.maturityDate ? loanListDate(r.maturityDate) : 'প্রযোজ্য নয়'] },
+            { h: 'গ্রান্টার', cell: r => {
+                const g = r.grantor || {};
+                return [loanListEsc(g.name || '-'), loanListEsc(g.mobile || '')];
+            } },
+            { h: 'ব্রাঞ্চ', cell: r => [loanListEsc(r.branch || '-')] }
+        ];
+ 
+        function loanListStatusBadge(rec) {
+            const closed = loanListIsClosed(rec);
+            const style = closed ? 'background:#e2e8f0; color:#334155;' : 'background:#dcfce7; color:#15803d;';
+            return `<span style="${style} padding:3px 10px; border-radius:12px; font-size:12px; font-weight:bold; white-space:nowrap;">${loanListStatusLabel(rec)}</span>`;
+        }
+ 
+        // ---------- মূল UI ----------
+        function loanListStatCard(title, value, sub, color) {
+            return `
+                <div style="background:white; border:1px solid #e2e8f0; border-top:4px solid ${color}; border-radius:10px; padding:12px 14px; box-shadow:0 2px 8px rgba(0,0,0,0.04);">
+                    <div style="font-size:12px; color:#64748b; font-weight:bold; margin-bottom:6px;">${title}</div>
+                    <div style="font-size:19px; font-weight:bold; color:#0f172a;">${value}</div>
+                    <div style="font-size:12px; color:#64748b; margin-top:4px;">${sub}</div>
+                </div>`;
+        }
+ 
+        function loanListSumAmount(list) {
+            return list.reduce((s, r) => s + (Number(r.loanAmount) || 0), 0);
+        }
+ 
+        function loanListComputeStats(list) {
+            const active = list.filter(r => !loanListIsClosed(r));
+            const closed = list.filter(r => loanListIsClosed(r));
+            const loaners = new Set(list.map(r => String(r.accNumber || '').trim()).filter(Boolean));
+            return {
+                total: list.length,
+                loaners: loaners.size,
+                totalAmount: loanListSumAmount(list),
+                totalPayable: list.reduce((s, r) => s + (Number(r.totalPayable) || 0), 0),
+                activeCount: active.length,
+                activeAmount: loanListSumAmount(active),
+                closedCount: closed.length,
+                closedAmount: loanListSumAmount(closed)
+            };
+        }
+ 
+        function loanListRenderStats() {
+            const box = document.getElementById('loanListStatsBox');
+            if (!box) return;
+            const scope = loanListScope();
+            const s = loanListComputeStats(loanListAll);
+            const shown = loanListGetDisplay();
+            box.innerHTML =
+                loanListStatCard('ব্রাঞ্চ', loanListEsc(scope.isAll ? 'সকল ব্রাঞ্চ' : (scope.branch || '-')), 'লোনের তথ্য', '#1e3c72') +
+                loanListStatCard('মোট বিতরণকৃত লোন', `${s.total} টি`, 'এখন পর্যন্ত', '#0284c7') +
+                loanListStatCard('লোনার সংখ্যা', `${s.loaners} জন`, 'আলাদা সদস্য', '#7c3aed') +
+                loanListStatCard('মোট লোনের পরিমাণ', loanFormatMoney(s.totalAmount), `সার্ভিস চার্জসহ ${loanFormatMoney(s.totalPayable)}`, '#0f766e') +
+                loanListStatCard('চলমান লোন', `${s.activeCount} টি`, loanFormatMoney(s.activeAmount), '#16a34a') +
+                loanListStatCard('পরিশোধকৃত লোন', `${s.closedCount} টি`, loanFormatMoney(s.closedAmount), '#64748b') +
+                loanListStatCard('এই তালিকার মোট', loanFormatMoney(loanListSumAmount(shown)), `${shown.length} টি লোন`, '#d97706');
+        }
+ 
+        async function renderLoanerListUI(container) {
+            loanListAll = [];
+            loanListSearchRec = null;
+            loanListSearchNote = '';
+            loanListSelected = null;
+ 
+            container.innerHTML = `
+                <div style="background: #f8fafc; padding: 24px; border-radius: 14px; border: 1px solid #cbd5e1;">
+                    <!-- মডিউল হেডার -->
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 2px solid #1e3c72; padding-bottom: 12px; margin-bottom: 20px;">
+                        <div>
+                            <h3 style="margin: 0; color: #1e3c72; font-size: 22px;">লোন ব্যবস্থাপনা — লোনার লিস্ট</h3>
+                            <p style="margin: 4px 0 0; font-size: 13px; color: #64748b;">আপনার ব্রাঞ্চে বিতরণ করা সব লোনের তথ্য</p>
+                        </div>
+                        <span style="background: #e3f2fd; color: #1e3c72; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 13px;">LOANER LIST</span>
+                    </div>
+ 
+                    <!-- ইউজারের তথ্য -->
+                    <div style="background: #ffffff; padding: 18px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 18px; box-shadow: 0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin: 0 0 14px; color: #1e3c72; font-size: 15px;">ইউজারের তথ্য</h4>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px;">
+                            ${loanListInfoInput('loanListUserId', 'ইউজার আইডি:')}
+                            ${loanListInfoInput('loanListUserName', 'ইউজার নাম:')}
+                            ${loanListInfoInput('loanListUserBranch', 'ব্রাঞ্চ:')}
+                            ${loanListInfoInput('loanListRunDate', 'তারিখ (রানিং ডেট):', 'date')}
+                        </div>
+                    </div>
+ 
+                    <!-- মোটের বক্স -->
+                    <div id="loanListStatsBox" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 18px;"></div>
+ 
+                    <!-- সার্চ ও কন্ট্রোল -->
+                    <div style="background: #eef4ff; padding: 16px 18px; border-radius: 12px; border: 1px solid #90caf9; margin-bottom: 18px;">
+                        <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+                            <input type="text" id="loanListSearchInput" placeholder="Acc নং / NID / লোন নং লিখুন (একটি লোন দেখাবে)" style="flex: 1; min-width: 240px; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-size: 14px;">
+                            <button type="button" onclick="loanListSearch()" style="padding: 11px 22px; background: #1e3c72; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">সার্চ</button>
+                            <button type="button" id="loanListRefreshBtn" onclick="loanListRefresh()" style="padding: 11px 20px; background: #0284c7; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">রিফ্রেশ</button>
+                            <button type="button" onclick="loanListClear()" style="padding: 11px 18px; background: #6c757d; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">ক্লিয়ার</button>
+                            <button type="button" onclick="loanListPrint()" style="padding: 11px 20px; background: #7c3aed; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold;">প্রিন্ট</button>
+                        </div>
+                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px;">
+                            <label for="loanListFilter" style="font-weight: bold; color: #1e3c72; font-size: 13px;">লোনের অবস্থা:</label>
+                            <select id="loanListFilter" onchange="loanListOnFilterChange()" style="padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; font-weight: bold;">
+                                <option value="">সব লোন</option>
+                                <option value="Active">চলমান লোন</option>
+                                <option value="Closed">পরিশোধকৃত লোন</option>
+                            </select>
+                            <span id="loanListCountBadge" style="background: #e0f2fe; color: #0369a1; padding: 4px 12px; border-radius: 16px; font-size: 12px; font-weight: bold;">দেখানো হচ্ছে: 0</span>
+                            <span id="loanListNote" style="font-size: 12px; color: #92400e; font-weight: bold;"></span>
+                        </div>
+                    </div>
+ 
+                    <!-- লোনার তালিকা -->
+                    <div style="background: #ffffff; padding: 16px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 22px;">
+                        <div class="table-container" style="margin-bottom: 0; overflow-x: auto; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px;">
+                            <table id="loanListTable" style="width: max-content; min-width: 0; border-collapse: collapse; font-size: 13px; table-layout: auto;">
+                                <thead id="loanListHead"></thead>
+                                <tbody id="loanListBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+ 
+                    <!-- নির্বাচিত লোনের বিস্তারিত -->
+                    <div id="loanListDetail"></div>
+                </div>
+            `;
+ 
+            const u = getActiveSomitiUserInfo();
+            const scope = loanListScope();
+            document.getElementById('loanListUserId').value = u.userId;
+            document.getElementById('loanListUserName').value = u.userName;
+            document.getElementById('loanListUserBranch').value = scope.isAll ? 'সকল ব্রাঞ্চ' : u.branch;
+            document.getElementById('loanListRunDate').value = loanTodayLocalIso();
+ 
+            loanListRenderStats();
+            loanListRenderTable();
+            await loanListRefresh(true);
+        }
+ 
+        function loanListInfoInput(id, label, type) {
+            return `
+                <div>
+                    <label for="${id}" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="${type || 'text'}" id="${id}" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                </div>`;
+        }
+ 
+        function loanListRenderTable() {
+            const head = document.getElementById('loanListHead');
+            const body = document.getElementById('loanListBody');
+            const badge = document.getElementById('loanListCountBadge');
+            const noteEl = document.getElementById('loanListNote');
+            if (!head || !body) return;
+ 
+            const list = loanListGetDisplay();
+            if (badge) badge.innerText = `দেখানো হচ্ছে: ${list.length}`;
+            if (noteEl) noteEl.innerText = loanListSearchRec ? loanListSearchNote : '';
+ 
+            const thStyle = 'padding:8px 10px; border:1px solid #cbd5e1; background:#e3f2fd; color:#1e3c72; text-align:left; white-space:nowrap; vertical-align:middle;';
+            head.innerHTML = '<tr>' +
+                LOAN_LIST_COLUMNS.map(c => `<th style="${thStyle}">${c.h}</th>`).join('') +
+                `<th style="${thStyle}">অবস্থা</th><th style="${thStyle}">অ্যাকশন</th></tr>`;
+ 
+            if (list.length === 0) {
+                body.innerHTML = `<tr><td colspan="${LOAN_LIST_COLUMNS.length + 2}" style="padding: 18px; text-align: center; color: #64748b;">কোনো লোন পাওয়া যায়নি</td></tr>`;
+                return;
+            }
+ 
+            const activeNo = loanListSelected ? loanListNo(loanListSelected) : '';
+            let html = '';
+            list.forEach((r, i) => {
+                const no = loanListNo(r);
+                const tdBase = 'padding:6px 10px; border:1px solid #cbd5e1; vertical-align:top;';
+                html += `<tr style="${no === activeNo ? 'background-color:#fff8db;' : ''}">`;
+                LOAN_LIST_COLUMNS.forEach(c => {
+                    const lines = c.cell(r, i);
+                    const wrapStyle = c.wrap ? 'white-space:normal; min-width:140px; max-width:240px;' : 'white-space:nowrap;';
+                    html += `<td style="${tdBase} ${wrapStyle}">${lines.join('<br>')}</td>`;
+                });
+                html += `<td style="${tdBase} white-space:nowrap;">${loanListStatusBadge(r)}</td>`;
+                html += `<td style="${tdBase} white-space:nowrap;"><button type="button" onclick="loanListSelect('${loanListEsc(no)}')" style="padding:6px 14px; background:#1e3c72; color:white; border:none; border-radius:6px; cursor:pointer; font-weight:bold;">দেখুন</button></td>`;
+                html += '</tr>';
+            });
+            body.innerHTML = html;
+        }
+ 
+        // ---------- রিফ্রেশ / সার্চ / ক্লিয়ার ----------
+        async function loanListLoad() {
+            const scope = loanListScope();
+            const arr = await loanListFetch(scope);
+            if (arr === null) {
+                loanListAll = [];
+                return false;
+            }
+            loanListAll = arr;
+            return true;
+        }
+ 
+        async function loanListRefresh(isAuto) {
+            if (isLoanListBusy) return;
+            isLoanListBusy = true;
+            const btn = document.getElementById('loanListRefreshBtn');
+            const orig = btn ? btn.innerText : 'রিফ্রেশ';
+            if (btn) { btn.disabled = true; btn.innerText = 'লোড হচ্ছে...'; }
+            try {
+                const ok = await loanListLoad();
+                if (!ok) {
+                    alert('আপনার ইউজারে কোনো ব্রাঞ্চ সেট করা নেই, তাই লোনের তালিকা দেখানো যাচ্ছে না। এডমিনকে জানান।');
+                }
+                const searchEl = document.getElementById('loanListSearchInput');
+                if (searchEl) searchEl.value = '';
+                loanListSearchRec = null;
+                loanListSearchNote = '';
+                loanListCloseDetail(true);
+                loanListRenderTable();
+                loanListRenderStats();
+                if (ok && loanListAll.length === 0 && !isAuto) {
+                    alert('আপনার ব্রাঞ্চে এখনো কোনো লোন বিতরণ হয়নি।');
+                }
+            } catch (e) {
+                console.error(e);
+                alert('লোনের তালিকা লোড করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+            } finally {
+                isLoanListBusy = false;
+                if (btn) { btn.disabled = false; btn.innerText = orig; }
+            }
+        }
+ 
+        async function loanListSearch() {
+            if (isLoanListBusy) return;
+            const raw = (document.getElementById('loanListSearchInput').value || '').trim();
+            if (!raw) {
+                alert('অনুগ্রহ করে অ্যাকাউন্ট নম্বর, NID অথবা লোন নম্বর লিখুন!');
+                return;
+            }
+            // একটি লোনই দেখানো হয়, তাই প্রথম নম্বরটি নেওয়া হয়
+            const token = loanBanglaDigitsToEnglish(raw).split(/[\s,;،।]+/).filter(Boolean)[0];
+ 
+            isLoanListBusy = true;
+            try {
+                let result = loanListFindOne(loanListAll, token);
+                if (!result) {
+                    // তালিকায় না পেলে একবার নতুন করে লোড করে আবার খোঁজে
+                    const ok = await loanListLoad();
+                    if (!ok) {
+                        alert('আপনার ইউজারে কোনো ব্রাঞ্চ সেট করা নেই, তাই লোনের তালিকা দেখানো যাচ্ছে না।');
+                        return;
+                    }
+                    result = loanListFindOne(loanListAll, token);
+                }
+                if (!result) {
+                    loanListSearchRec = null;
+                    loanListSearchNote = '';
+                    loanListRenderTable();
+                    loanListRenderStats();
+                    alert('এই তথ্য দিয়ে আপনার ব্রাঞ্চে কোনো বিতরণকৃত লোন পাওয়া যায়নি!');
+                    return;
+                }
+                loanListSearchRec = result.rec;
+                loanListSearchNote = result.others > 0
+                    ? `এই সদস্যের আরও ${result.others} টি লোন আছে। এখানে ${loanListIsClosed(result.rec) ? 'সর্বশেষ' : 'চলমান'} লোনটি দেখানো হচ্ছে। সব দেখতে ক্লিয়ার চাপুন।`
+                    : '';
+                loanListRenderTable();
+                loanListRenderStats();
+                await loanListSelect(loanListNo(result.rec));
+            } catch (e) {
+                console.error(e);
+                alert('সার্চ করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+            } finally {
+                isLoanListBusy = false;
+            }
+        }
+ 
+        function loanListOnFilterChange() {
+            loanListSearchRec = null;
+            loanListSearchNote = '';
+            const searchEl = document.getElementById('loanListSearchInput');
+            if (searchEl) searchEl.value = '';
+            loanListCloseDetail(true);
+            loanListRenderTable();
+            loanListRenderStats();
+        }
+ 
+        function loanListClear() {
+            const searchEl = document.getElementById('loanListSearchInput');
+            const filterEl = document.getElementById('loanListFilter');
+            if (searchEl) searchEl.value = '';
+            if (filterEl) filterEl.value = '';
+            loanListSearchRec = null;
+            loanListSearchNote = '';
+            loanListCloseDetail(true);
+            loanListRenderTable();
+            loanListRenderStats();
+        }
+ 
+        // ---------- একটি লোনের বিস্তারিত ----------
+        function loanListTile(label, value, tone) {
+            let bg = '#f8fafc', border = '#e2e8f0', color = '#0f172a';
+            if (tone === 'green') { bg = '#f0fdf4'; border = '#bbf7d0'; color = '#15803d'; }
+            else if (tone === 'blue') { bg = '#eff6ff'; border = '#bfdbfe'; color = '#1d4ed8'; }
+            return `
+                <div style="background:${bg}; border:1px solid ${border}; border-radius:8px; padding:10px 12px;">
+                    <div style="font-size:12px; color:#64748b; margin-bottom:4px;">${label}</div>
+                    <div style="font-size:15px; font-weight:bold; color:${color}; word-break:break-word;">${value === '' || value === undefined || value === null ? '-' : value}</div>
+                </div>`;
+        }
+ 
+        function loanListSection(title, inner, borderColor) {
+            return `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid ${borderColor || '#cbd5e1'}; margin-bottom:18px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                    <h4 style="margin:0 0 14px; color:#1e3c72; font-size:16px;">${title}</h4>
+                    ${inner}
+                </div>`;
+        }
+ 
+        function loanListCloseDetail(silent) {
+            loanListSelected = null;
+            const box = document.getElementById('loanListDetail');
+            if (box) box.innerHTML = '';
+            if (!silent) loanListRenderTable();
+        }
+ 
+        async function loanListSelect(loanNo) {
+            const rec = loanListAll.find(r => loanListNo(r) === String(loanNo).trim());
+            if (!rec) return;
+            loanListSelected = rec;
+            loanListRenderTable();
+            loanListRenderDetail(rec, null, null);
+ 
+            // লোনারের সর্বশেষ তথ্য (members) ও আবেদনের তথ্য (গ্রান্টারের ছবির জন্য)
+            let memberDoc = null;
+            let appDoc = null;
+            try {
+                const [m, a] = await Promise.all([
+                    window.getDoc(window.doc(window.db, "members", String(rec.accNumber || '').trim())),
+                    rec.applicationNumber ? window.getDoc(window.doc(window.db, "loans", String(rec.applicationNumber))) : Promise.resolve(null)
+                ]);
+                if (m && m.exists()) memberDoc = m.data();
+                if (a && a.exists()) appDoc = a.data();
+            } catch (e) {
+                console.error(e);
+            }
+            if (loanListSelected && loanListNo(loanListSelected) === loanListNo(rec)) {
+                loanListRenderDetail(rec, memberDoc, appDoc);
+            }
+        }
+ 
+        function loanListRenderDetail(rec, memberDoc, appDoc) {
+            const box = document.getElementById('loanListDetail');
+            if (!box) return;
+            const mem = (memberDoc && memberDoc.member) || (appDoc && appDoc.member) || {};
+            const gr = (appDoc && appDoc.grantor) || rec.grantor || {};
+            const io = !!rec.isInterestOnly;
+ 
+            const borrower =
+                loanListTile('নাম', loanListEsc(rec.memberName || mem.name)) +
+                loanListTile('Acc নং', loanListEsc(rec.accNumber)) +
+                loanListTile('NID', loanListEsc(rec.nid || mem.nid)) +
+                loanListTile('পিতা / স্বামীর নাম', loanListEsc(mem.fatherName || rec.memberFatherName)) +
+                loanListTile('মোবাইল', loanListEsc(mem.mobile || rec.memberMobile)) +
+                loanListTile('ঠিকানা', loanListEsc(mem.address || rec.memberAddress));
+ 
+            const terms = io
+                ? loanListTile('ঋণের ধরন', loanListEsc(rec.loanType)) +
+                  loanListTile('ঋণের পরিমাণ', loanFormatMoney(rec.loanAmount), 'blue') +
+                  loanListTile('মাসিক সার্ভিস চার্জ হার', loanListEsc((rec.serviceChargeRate || rec.serviceChargePercent || '') + '%')) +
+                  loanListTile('প্রতি মাসে প্রদেয়', loanFormatMoney(rec.monthlyServiceCharge || rec.installmentAmount), 'green') +
+                  loanListTile('মেয়াদ / কিস্তি', 'প্রযোজ্য নয়')
+                : loanListTile('ঋণের ধরন', loanListEsc(rec.loanType)) +
+                  loanListTile('মেয়াদ', loanListEsc(rec.loanTenure)) +
+                  loanListTile('ঋণের পরিমাণ', loanFormatMoney(rec.loanAmount), 'blue') +
+                  loanListTile('সার্ভিস চার্জ হার', loanListEsc((rec.serviceChargeRate || rec.serviceChargePercent || '') + '%')) +
+                  loanListTile('সার্ভিস চার্জের পরিমাণ', loanFormatMoney(rec.serviceChargeAmount)) +
+                  loanListTile('মোট পরিশোধযোগ্য', loanFormatMoney(rec.totalPayable), 'green') +
+                  loanListTile('কিস্তির সংখ্যা', `${rec.totalInstallments || 0} টি`) +
+                  loanListTile('প্রতি কিস্তির পরিমাণ', loanFormatMoney(rec.installmentAmount), 'green') +
+                  loanListTile('মেয়াদ শেষের তারিখ', loanListEsc(loanListDate(rec.maturityDate)));
+ 
+            const trail =
+                loanListTile('লোন নং', loanListEsc(loanListNo(rec)), 'blue') +
+                loanListTile('আবেদন নং', loanListEsc(rec.applicationNumber)) +
+                loanListTile('ট্রানজ্যাকশন নং', loanListEsc(rec.txnNumber), 'blue') +
+                loanListTile('অবস্থা', loanListStatusBadge(rec)) +
+                loanListTile('আবেদনকারী ইউজার', loanListEsc(loanListUserText(rec.appliedByUserName, rec.appliedByUserId))) +
+                loanListTile('আবেদনের তারিখ', loanListEsc(loanListDate(rec.applicationDate))) +
+                loanListTile('অনুমোদনকারী ইউজার', loanListEsc(loanListUserText(rec.approvedByUserName, rec.approvedByUserId)), 'green') +
+                loanListTile('অনুমোদনের তারিখ ও সময়', loanListEsc(rec.approvedAt ? loanListDateTime(rec.approvedAt) : loanListDate(rec.approvedDate)), 'green') +
+                loanListTile('বিতরণকারী ইউজার', loanListEsc(loanListUserText(rec.disbursedByUserName, rec.disbursedByUserId)), 'green') +
+                loanListTile('বিতরণের তারিখ ও সময়', loanListEsc(rec.disbursedAt ? loanListDateTime(rec.disbursedAt) : loanListDate(rec.disbursementDate)), 'green') +
+                loanListTile('ব্রাঞ্চ', loanListEsc(rec.branch));
+ 
+            const grPhoto = gr.photoBase64
+                ? `<img src="${gr.photoBase64}" alt="Grantor Photo" style="width:100px; height:118px; object-fit:cover; border-radius:8px; border:2px solid #1e3c72;">`
+                : `<div style="width:100px; height:118px; border-radius:8px; border:2px dashed #cbd5e1; display:flex; align-items:center; justify-content:center; color:#94a3b8; font-size:12px; text-align:center;">ছবি নেই</div>`;
+            const grantor = `
+                <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:flex-start;">
+                    <div>${grPhoto}</div>
+                    <div style="flex:1; min-width:260px; display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">
+                        ${loanListTile('নাম', loanListEsc(gr.name))}
+                        ${loanListTile('পিতা / স্বামীর নাম', loanListEsc(gr.fatherName))}
+                        ${loanListTile('NID', loanListEsc(gr.nid))}
+                        ${loanListTile('মোবাইল', loanListEsc(gr.mobile))}
+                        ${loanListTile('পেশা', loanListEsc(gr.occupation))}
+                        ${loanListTile('সদস্যের সাথে সম্পর্ক', loanListEsc(gr.relation))}
+                        ${loanListTile('ঠিকানা', loanListEsc(gr.address))}
+                    </div>
+                </div>`;
+ 
+            const grid = inner => `<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">${inner}</div>`;
+            box.innerHTML =
+                loanListSection(`লোন নং ${loanListEsc(loanListNo(rec))} — বিস্তারিত`, grid(trail), '#1e3c72') +
+                loanListSection('লোনারের তথ্য', grid(borrower)) +
+                loanListSection('ঋণের তথ্য', grid(terms)) +
+                loanListSection('গ্রান্টারের তথ্য', grantor) +
+                `<div style="display:flex; justify-content:flex-end; margin-bottom:10px;">
+                    <button type="button" onclick="loanListCloseDetail()" style="padding:12px 24px; background:#6c757d; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">বন্ধ করুন</button>
+                </div>`;
+        }
+ 
+        // ---------- প্রিন্ট ----------
+        // কলামের মাপ লেখা অনুযায়ী; পুরো টেবিল একটি পেজের প্রস্থে আপনা-আপনি ছোট হয়ে বসে
+        function loanListBuildPrintHtml(list, scope) {
+            const stats = loanListComputeStats(list);
+            const now = new Date();
+            const nowText = loanListDateTime(now.toISOString());
+ 
+            const thStyle = 'padding:4px 6px; border:1px solid #64748b; background:#e3f2fd; color:#1e3c72; text-align:left; white-space:nowrap; vertical-align:middle;';
+            const tdBase = 'padding:3px 6px; border:1px solid #94a3b8; vertical-align:top;';
+ 
+            let rows = '';
+            list.forEach((r, i) => {
+                rows += '<tr>';
+                LOAN_LIST_COLUMNS.forEach(c => {
+                    const wrapStyle = c.wrap ? 'white-space:normal; min-width:110px; max-width:200px;' : 'white-space:nowrap;';
+                    rows += `<td style="${tdBase} ${wrapStyle}">${c.cell(r, i).join('<br>')}</td>`;
+                });
+                rows += `<td style="${tdBase} white-space:nowrap; font-weight:bold;">${loanListStatusLabel(r)}</td></tr>`;
+            });
+ 
+            const head = '<tr>' + LOAN_LIST_COLUMNS.map(c => `<th style="${thStyle}">${c.h}</th>`).join('') + `<th style="${thStyle}">অবস্থা</th></tr>`;
+            const branchText = scope.isAll ? 'সকল ব্রাঞ্চ' : scope.branch;
+ 
+            return `<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<title>লোনার লিস্ট</title>
+<style>
+    @page { size: A4 landscape; margin: 8mm; }
+    body { font-family: 'SolaimanLipi', Arial, sans-serif; color: #1e293b; margin: 0; padding: 8px; }
+    h2 { text-align: center; color: #1e3c72; margin: 0 0 6px; }
+    .meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 24px; font-size: 12px; margin-bottom: 6px; }
+    .meta div { white-space: nowrap; }
+    .sum { font-size: 12px; margin: 4px 0 8px; padding: 5px 8px; background: #f1f5f9; border: 1px solid #cbd5e1; }
+    table { border-collapse: collapse; font-size: 11px; width: max-content; }
+    #wrap { width: 100%; }
+</style>
+</head>
+<body>
+    <h2>লোনার লিস্ট</h2>
+    <div class="meta">
+        <div><b>ব্রাঞ্চ:</b> ${loanListEsc(branchText)}</div>
+        <div><b>তালিকা:</b> ${loanListEsc(loanListFilterLabel())}</div>
+        <div><b>প্রিন্ট করেছেন:</b> ${loanListEsc(loanListUserText(scope.userName, scope.userId))}</div>
+        <div><b>ইউজারের ব্রাঞ্চ:</b> ${loanListEsc(scope.branch || '-')}</div>
+        <div><b>প্রিন্টের সময়:</b> ${loanListEsc(nowText)}</div>
+    </div>
+    <div class="sum">
+        মোট লোন: <b>${stats.total} টি</b> &nbsp;|&nbsp; লোনার: <b>${stats.loaners} জন</b> &nbsp;|&nbsp;
+        মোট লোনের পরিমাণ: <b>${loanListMoney(stats.totalAmount)} টাকা</b> &nbsp;|&nbsp;
+        চলমান: <b>${stats.activeCount} টি (${loanListMoney(stats.activeAmount)})</b> &nbsp;|&nbsp;
+        পরিশোধিত: <b>${stats.closedCount} টি (${loanListMoney(stats.closedAmount)})</b>
+    </div>
+    <div id="wrap"><table id="lt"><thead>${head}</thead><tbody>${rows}</tbody></table></div>
+<script>
+    window.onload = function () {
+        var t = document.getElementById('lt');
+        var avail = 1040;   // A4 landscape এর ব্যবহারযোগ্য প্রস্থ (পিক্সেল)
+        if (t && t.scrollWidth > avail) { t.style.zoom = (avail / t.scrollWidth); }
+        setTimeout(function () { window.print(); }, 300);
+    };
+<\/script>
+</body>
+</html>`;
+        }
+ 
+        function loanListPrint() {
+            const list = loanListGetDisplay();
+            if (!list || list.length === 0) {
+                alert('প্রিন্ট করার মতো কোনো লোন তালিকায় নেই!');
+                return;
+            }
+            const scope = loanListScope();
+            const win = window.open('', '_blank', 'width=1200,height=850');
+            if (!win) {
+                alert('প্রিন্ট উইন্ডো খুলতে পারেনি। ব্রাউজারে পপ-আপ চালু করুন।');
+                return;
+            }
+            win.document.open();
+            win.document.write(loanListBuildPrintHtml(list, scope));
+            win.document.close();
         }
 
         // =========================================================================
