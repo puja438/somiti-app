@@ -3386,7 +3386,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         }
 
        async function syncTransferredMemberToRelatedCollections(accNo, targetUser, transferredAtIso) {
-            const relatedCollections = ["deposits", "savings", "loans"];
+            const relatedCollections = ["deposits", "savings", "loans", "loan_accounts"];
             const warnings = [];
 
             for (const colName of relatedCollections) {
