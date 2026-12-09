@@ -175,7 +175,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
         import { getAnalytics } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-analytics.js";
-        import { getFirestore, collection, addDoc, getDocs, updateDoc, deleteDoc, doc, setDoc, getDoc, runTransaction } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
+        import { getFirestore, collection, addDoc, getDocs, updateDoc, deleteDoc, doc, setDoc, getDoc, runTransaction, query, where } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
 
         const firebaseConfig = {
           apiKey: "AIzaSyBMQnh34_oN4pQr-lfMMNpb-_VPAk2ROOk",
@@ -202,6 +202,9 @@
         window.setDoc = setDoc;
         window.getDoc = getDoc;
         window.runTransaction = runTransaction;
+        window.query = query;
+        window.where = where;
+
     </script>
 
     <!-- ================= CONFIGURATION ================= -->
@@ -621,6 +624,8 @@
                 await renderLoanDisbursementUI(formArea);
              } else if (moduleKey === 'Loan-4') {
                 await renderLoanerListUI(formArea);
+             } else if (moduleKey === 'Trans-1') {
+                await renderCollectionUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -10182,6 +10187,1144 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             win.document.open();
             win.document.write(loanListBuildPrintHtml(list, scope));
             win.document.close();
+        }
+        // =========================================================================
+        // লেনদেন: কালেকশন (Trans-1)
+        // নির্ভরতা: Loan-1 এর কোড (loanAddMonthsToIso, loanTodayLocalIso, loanBanglaDigitsToEnglish,
+        //           loanFormatMoney, loanFormatDateDisplay)
+        // ডাটা: members, savings (Savings-1), loan_accounts (Loan-3), deposits (ডিপোজিট)
+        // =========================================================================
+        let colMembers = new Map();     // সদস্য Acc নং -> সংক্ষিপ্ত তথ্য (ইউজারের আন্ডারের সদস্য)
+        let colSavings = [];            // সঞ্চয়/ডিপিএস অ্যাকাউন্ট
+        let colLoans = [];              // চলমান ঋণ
+        let colDeposits = [];           // ডিপোজিট
+        let colDaily = { savingsTotal: 0, loanTotal: 0, count: 0, savingsCount: 0, loanCount: 0, seq: 0 };
+        let colRunDate = '';
+        let colSearchResult = null;     // সার্চ ফলাফল (না থাকলে null = সব দেখানো)
+        let colSelected = null;         // { kind: 'savings'|'loan'|'deposit', rec }
+        let colLimit = 200;
+        let isColBusy = false;
+ 
+        const COL_ALL_BRANCH_RE = /^\s*(সব|সকল)\s*ব্রাঞ্চ\s*$|^\s*all\s*branch(es)?\s*$/i;
+        const COL_TYPE_LABELS = { daily: 'দৈনিক', weekly: 'সাপ্তাহিক', monthly: 'মাসিক', monthly_interest: 'মাসিক ইন্টারেস্ট', deposit: 'ডিপোজিট' };
+ 
+        function colEsc(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+ 
+        function colR2(n) {
+            return Math.round((Number(n) || 0) * 100) / 100;
+        }
+ 
+        function colMoney(n) {
+            return (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        }
+ 
+        function colTk(n) {
+            return colMoney(n) + ' টাকা';
+        }
+ 
+        function colDate(iso) {
+            return iso ? loanFormatDateDisplay(iso) : '-';
+        }
+ 
+        // ---------- ইউজার ও সীমা ----------
+        function colScope() {
+            const u = getActiveSomitiUserInfo();
+            const branch = String(u.branch || '').trim();
+            return {
+                isAll: u.userId === 'admin' || COL_ALL_BRANCH_RE.test(branch),
+                userId: String(u.userId || '').trim(),
+                userName: u.userName || '',
+                branch: branch
+            };
+        }
+ 
+        function colUserKey(userId) {
+            return String(userId || '').replace(/[^A-Za-z0-9]/g, '') || 'U';
+        }
+ 
+        function colYmd(iso) {
+            return String(iso || '').replace(/-/g, '');
+        }
+ 
+        // ---------- কিস্তির সময়সূচি ও বকেয়া হিসাব ----------
+        function colDayNum(iso) {
+            const p = String(iso || '').split('-').map(Number);
+            if (p.length !== 3 || p.some(n => Number.isNaN(n))) return NaN;
+            return Date.UTC(p[0], p[1] - 1, p[2]) / 86400000;
+        }
+ 
+        // k-তম কিস্তির তারিখ: দৈনিক = শুরু + k দিন, সাপ্তাহিক = শুরু + 7k দিন, মাসিক = শুরু + k মাস
+        // রিটার্ন: through = আজ (আজসহ) পর্যন্ত কয়টি কিস্তির তারিখ এসেছে, before = আজকের আগে পর্যন্ত কয়টি
+        function colInstallmentsDue(typeKey, startIso, todayIso, maxCount) {
+            const cap = Number.isFinite(maxCount) ? maxCount : Infinity;
+            const clamp = n => Math.max(0, Math.min(cap, n));
+            const diff = colDayNum(todayIso) - colDayNum(startIso);
+            if (Number.isNaN(diff)) return { through: 0, before: 0 };
+ 
+            if (typeKey === 'daily') {
+                return { through: clamp(diff), before: clamp(diff - 1) };
+            }
+            if (typeKey === 'weekly') {
+                return {
+                    through: diff >= 0 ? clamp(Math.floor(diff / 7)) : 0,
+                    before: diff - 1 >= 0 ? clamp(Math.floor((diff - 1) / 7)) : 0
+                };
+            }
+            // মাসিক ও মাসিক ইন্টারেস্ট
+            let through = 0;
+            let before = 0;
+            for (let k = 1; k <= 1200 && k <= cap; k++) {
+                const due = loanAddMonthsToIso(startIso, k);
+                if (!due || due > todayIso) break;
+                through = k;
+                if (due < todayIso) before = k;
+            }
+            return { through, before };
+        }
+ 
+        function colTypeKeyOf(kind, rec) {
+            if (kind === 'deposit') return 'deposit';
+            if (kind === 'loan') return rec.loanTypeKey || '';
+            if (rec.savingsTypeKey) return rec.savingsTypeKey;
+            const map = { 'দৈনিক': 'daily', 'সাপ্তাহিক': 'weekly', 'মাসিক': 'monthly' };
+            return map[rec.savingsType] || '';
+        }
+ 
+        // অ্যাকাউন্টের সময়সূচি
+        function colSchedule(kind, rec) {
+            const typeKey = colTypeKeyOf(kind, rec);
+            const inst = Number(rec.installmentAmount) || 0;
+            const paid = colR2(rec.paidAmount);
+            if (kind === 'loan') {
+                if (rec.isInterestOnly || typeKey === 'monthly_interest') {
+                    return { typeKey: 'monthly_interest', startIso: rec.disbursementDate, inst, count: Infinity, cap: Infinity, paid, interestOnly: true };
+                }
+                const n = Number(rec.totalInstallments) || 0;
+                const cap = colR2(Number(rec.totalPayable) || n * inst);
+                return { typeKey, startIso: rec.disbursementDate, inst, count: n, cap, paid, interestOnly: false };
+            }
+            const n = Number(rec.totalInstallments) || 0;
+            return { typeKey, startIso: rec.date, inst, count: n, cap: colR2(n * inst), paid, interestOnly: false };
+        }
+ 
+        function colDueInfo(sch, todayIso) {
+            const { through, before } = colInstallmentsDue(sch.typeKey, sch.startIso, todayIso, sch.count);
+            const expToday = Math.min(through * sch.inst, sch.cap);
+            const expPrev = Math.min(before * sch.inst, sch.cap);
+            const overdue = colR2(Math.max(0, expPrev - sch.paid));
+            const totalDue = colR2(Math.max(0, expToday - sch.paid));
+            const dueToday = colR2(Math.max(0, totalDue - overdue));
+            const advance = colR2(Math.max(0, sch.paid - expToday));
+            const infinite = sch.cap === Infinity;
+            const remaining = infinite ? Infinity : colR2(Math.max(0, sch.cap - sch.paid));
+            const base = infinite ? sch.inst : colR2(Math.min(sch.inst, remaining));
+            return {
+                overdue, dueToday, totalDue, advance, remaining, base,
+                overdueInstallments: sch.inst > 0 ? Math.ceil(overdue / sch.inst - 1e-9) : 0,
+                paidInstallments: sch.inst > 0 ? Math.floor(sch.paid / sch.inst + 1e-9) : 0,
+                isDueToday: through > before,
+                done: !infinite && remaining <= 0.004
+            };
+        }
+ 
+        // ---------- ডাটা লোড ----------
+        function colMemberInfo(m, acc) {
+            const mem = m.member || {};
+            return {
+                accNumber: acc,
+                name: mem.name || m.name || '',
+                mobile: mem.mobile || m.mobile || '',
+                address: mem.address || m.address || '',
+                nid: mem.nid || m.nid || '',
+                fatherName: mem.fatherName || '',
+                status: m.status || 'Active',
+                userId: String(m.userId || '').trim(),
+                branch: m.branch || ''
+            };
+        }
+ 
+        function colIsOpen(rec) {
+            return (rec.status || 'Active') !== 'Closed';
+        }
+ 
+        async function colFetchAccounts(collectionName, accList, scope) {
+            const out = [];
+            const accSet = new Set(accList);
+            if (scope.isAll || !(window.query && window.where)) {
+                // query/where না থাকলে বা সব-ব্রাঞ্চ ইউজারের জন্য পুরো কালেকশন পড়ে ফিল্টার করে
+                const snap = await window.getDocs(window.collection(window.db, collectionName));
+                snap.forEach(d => {
+                    const data = d.data() || {};
+                    if (scope.isAll || accSet.has(String(data.accNumber || '').trim())) {
+                        out.push(Object.assign({ id: d.id }, data));
+                    }
+                });
+                return out;
+            }
+            for (let i = 0; i < accList.length; i += 30) {
+                const chunk = accList.slice(i, i + 30);
+                const snap = await window.getDocs(window.query(
+                    window.collection(window.db, collectionName),
+                    window.where("accNumber", "in", chunk)
+                ));
+                snap.forEach(d => out.push(Object.assign({ id: d.id }, d.data())));
+            }
+            return out;
+        }
+ 
+        async function colLoadDaily(scope, runDate) {
+            const ref = window.doc(window.db, "collection_daily", `${colUserKey(scope.userId)}_${colYmd(runDate)}`);
+            const s = await window.getDoc(ref);
+            const d = s.exists() ? (s.data() || {}) : {};
+            return {
+                savingsTotal: Number(d.savingsTotal) || 0,
+                loanTotal: Number(d.loanTotal) || 0,
+                count: Number(d.count) || 0,
+                savingsCount: Number(d.savingsCount) || 0,
+                loanCount: Number(d.loanCount) || 0,
+                seq: Number(d.seq) || 0
+            };
+        }
+ 
+        // ইউজারের আন্ডারের সদস্য (members.userId = ইউজার) ও তাদের সব হিসাব
+        async function colLoadPortfolio() {
+            const scope = colScope();
+            colRunDate = loanTodayLocalIso();
+ 
+            const allMembers = await refreshSomitiMembersCache(false);
+            const map = new Map();
+            (allMembers || []).forEach(m => {
+                const acc = String(m.accNumber || m.id || '').trim();
+                if (!acc) return;
+                if (scope.isAll || String(m.userId || '').trim() === scope.userId) {
+                    map.set(acc, colMemberInfo(m, acc));
+                }
+            });
+            colMembers = map;
+ 
+            const accList = Array.from(map.keys());
+            if (accList.length === 0) {
+                colSavings = []; colLoans = []; colDeposits = [];
+            } else {
+                const [s, l, d] = await Promise.all([
+                    colFetchAccounts('savings', accList, scope),
+                    colFetchAccounts('loan_accounts', accList, scope),
+                    colFetchAccounts('deposits', accList, scope)
+                ]);
+                colSavings = s.filter(colIsOpen);
+                colLoans = l.filter(colIsOpen);
+                colDeposits = d.filter(colIsOpen);
+            }
+            colDaily = await colLoadDaily(scope, colRunDate);
+        }
+ 
+        // ---------- সারাংশ ----------
+        function colRecNo(kind, rec) {
+            if (kind === 'savings') return String(rec.savingsAccNumber || rec.id || '').trim();
+            if (kind === 'loan') return String(rec.loanAccountNumber || rec.id || '').trim();
+            return String(rec.depositAccNumber || rec.id || '').trim();
+        }
+ 
+        function colComputeStats(todayIso) {
+            const st = {
+                members: colMembers.size,
+                saverSet: new Set(), loanerSet: new Set(), depositorSet: new Set(),
+                savingsByType: { daily: 0, weekly: 0, monthly: 0 },
+                loansByType: { daily: 0, weekly: 0, monthly: 0, monthly_interest: 0 },
+                savingsPaid: 0, loanDisbursed: 0, loanOutstanding: 0, depositTotal: 0,
+                dueTodaySavings: 0, dueTodayLoan: 0, overdueSavings: 0, overdueLoan: 0,
+                overdueAccounts: 0
+            };
+            colSavings.forEach(r => {
+                st.saverSet.add(String(r.accNumber || '').trim());
+                const k = colTypeKeyOf('savings', r);
+                if (st.savingsByType[k] !== undefined) st.savingsByType[k]++;
+                st.savingsPaid += colR2(r.paidAmount);
+                const info = colDueInfo(colSchedule('savings', r), todayIso);
+                st.dueTodaySavings += info.dueToday;
+                st.overdueSavings += info.overdue;
+                if (info.overdue > 0) st.overdueAccounts++;
+            });
+            colLoans.forEach(r => {
+                st.loanerSet.add(String(r.accNumber || '').trim());
+                const k = colTypeKeyOf('loan', r);
+                if (st.loansByType[k] !== undefined) st.loansByType[k]++;
+                st.loanDisbursed += Number(r.loanAmount) || 0;
+                const sch = colSchedule('loan', r);
+                st.loanOutstanding += sch.interestOnly ? (Number(r.loanAmount) || 0) : colR2(Math.max(0, sch.cap - sch.paid));
+                const info = colDueInfo(sch, todayIso);
+                st.dueTodayLoan += info.dueToday;
+                st.overdueLoan += info.overdue;
+                if (info.overdue > 0) st.overdueAccounts++;
+            });
+            colDeposits.forEach(r => {
+                st.depositorSet.add(String(r.accNumber || '').trim());
+                st.depositTotal += Number(r.amount) || 0;
+            });
+            return st;
+        }
+ 
+        function colStatCard(title, value, sub, color) {
+            return `
+                <div style="background:white; border:1px solid #e2e8f0; border-top:4px solid ${color}; border-radius:10px; padding:11px 13px; box-shadow:0 2px 8px rgba(0,0,0,0.04);">
+                    <div style="font-size:12px; color:#64748b; font-weight:bold; margin-bottom:5px;">${title}</div>
+                    <div style="font-size:18px; font-weight:bold; color:#0f172a;">${value}</div>
+                    <div style="font-size:12px; color:#64748b; margin-top:3px;">${sub}</div>
+                </div>`;
+        }
+ 
+        function colRenderStats() {
+            const box = document.getElementById('colStatsBox');
+            if (!box) return;
+            const st = colComputeStats(colRunDate || loanTodayLocalIso());
+            const grid = inner => `<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px; margin-bottom:14px;">${inner}</div>`;
+            const title = t => `<div style="font-weight:bold; color:#1e3c72; margin:4px 0 8px; font-size:14px;">${t}</div>`;
+ 
+            const members =
+                colStatCard('মোট সদস্য', `${st.members} জন`, 'আপনার আন্ডারে', '#1e3c72') +
+                colStatCard('লোনার', `${st.loanerSet.size} জন`, `${colLoans.length} টি চলমান ঋণ (দৈনিক ${st.loansByType.daily}, সাপ্তাহিক ${st.loansByType.weekly}, মাসিক ${st.loansByType.monthly}, ইন্টারেস্ট ${st.loansByType.monthly_interest})`, '#7c3aed') +
+                colStatCard('সেভিং/ডিপিএস গ্রাহক', `${st.saverSet.size} জন`, `${colSavings.length} টি হিসাব (দৈনিক ${st.savingsByType.daily}, সাপ্তাহিক ${st.savingsByType.weekly}, মাসিক ${st.savingsByType.monthly})`, '#0284c7') +
+                colStatCard('ডিপোজিট গ্রাহক', `${st.depositorSet.size} জন`, `${colDeposits.length} টি ডিপোজিট`, '#0f766e');
+ 
+            const amounts =
+                colStatCard('মোট সঞ্চয় (জমা)', colTk(st.savingsPaid), 'সেভিং/ডিপিএস এ এখন পর্যন্ত জমা', '#0284c7') +
+                colStatCard('মোট ঋণ (বিতরণকৃত)', colTk(st.loanDisbursed), 'চলমান ঋণের মূল টাকা', '#7c3aed') +
+                colStatCard('ঋণের বাকি', colTk(st.loanOutstanding), 'সার্ভিস চার্জসহ আদায় বাকি', '#dc2626') +
+                colStatCard('মোট ডিপোজিট', colTk(st.depositTotal), 'চলমান ডিপোজিট', '#0f766e');
+ 
+            const todayBox =
+                colStatCard('আজকের কালেকশন', colTk(colDaily.savingsTotal + colDaily.loanTotal), `সঞ্চয় ${colTk(colDaily.savingsTotal)} | ঋণ ${colTk(colDaily.loanTotal)} | ${colDaily.count} টি আদায়`, '#16a34a') +
+                colStatCard('আজকের আদায় বাকি', colTk(st.dueTodaySavings + st.dueTodayLoan), `সঞ্চয় ${colTk(st.dueTodaySavings)} | ঋণ ${colTk(st.dueTodayLoan)}`, '#d97706') +
+                colStatCard('মোট বকেয়া (আগের দিনের)', colTk(st.overdueSavings + st.overdueLoan), `সঞ্চয় ${colTk(st.overdueSavings)} | ঋণ ${colTk(st.overdueLoan)} | ${st.overdueAccounts} টি হিসাব`, '#dc2626');
+ 
+            box.innerHTML =
+                title(`আজকের হিসাব (${colDate(colRunDate)})`) + grid(todayBox) +
+                title('আমার সদস্য ও হিসাব') + grid(members) +
+                title('টাকার পরিমাণ') + grid(amounts);
+        }
+ 
+        // ---------- তালিকা ----------
+        function colGetGroup() {
+            return (document.getElementById('colGroupSelect')?.value || 'savings');
+        }
+ 
+        function colGetTypeFilter() {
+            return (document.getElementById('colTypeSelect')?.value || '');
+        }
+ 
+        function colFillTypeOptions() {
+            const sel = document.getElementById('colTypeSelect');
+            if (!sel) return;
+            const keys = colGetGroup() === 'loan'
+                ? ['daily', 'weekly', 'monthly', 'monthly_interest']
+                : ['daily', 'weekly', 'monthly', 'deposit'];
+            sel.innerHTML = `<option value="">সব ধরন</option>` + keys.map(k => `<option value="${k}">${COL_TYPE_LABELS[k]}</option>`).join('');
+        }
+ 
+        // বর্তমান গ্রুপ (সঞ্চয়/ঋণ) ও ধরন অনুযায়ী দেখানোর হিসাবগুলো
+        function colCollectRows() {
+            const group = colGetGroup();
+            const typeFilter = colGetTypeFilter();
+            const today = colRunDate || loanTodayLocalIso();
+            let rows = [];
+ 
+            const src = colSearchResult
+                ? { savings: colSearchResult.savings, loans: colSearchResult.loans, deposits: colSearchResult.deposits }
+                : { savings: colSavings, loans: colLoans, deposits: colDeposits };
+ 
+            if (group === 'loan') {
+                src.loans.forEach(r => rows.push({ kind: 'loan', rec: r }));
+            } else {
+                src.savings.forEach(r => rows.push({ kind: 'savings', rec: r }));
+                src.deposits.forEach(r => rows.push({ kind: 'deposit', rec: r }));
+            }
+            if (typeFilter) rows = rows.filter(x => colTypeKeyOf(x.kind, x.rec) === typeFilter);
+ 
+            rows.forEach(x => {
+                x.member = colMembers.get(String(x.rec.accNumber || '').trim()) || null;
+                x.info = x.kind === 'deposit' ? null : colDueInfo(colSchedule(x.kind, x.rec), today);
+            });
+ 
+            // সাজানো: বকেয়া আগে, তারপর আজকের প্রদেয়, তারপর নাম
+            rows.sort((a, b) => {
+                const oa = a.info ? a.info.overdue : 0;
+                const ob = b.info ? b.info.overdue : 0;
+                if ((oa > 0) !== (ob > 0)) return oa > 0 ? -1 : 1;
+                if (oa !== ob) return ob - oa;
+                const da = a.info ? a.info.dueToday : 0;
+                const db = b.info ? b.info.dueToday : 0;
+                if ((da > 0) !== (db > 0)) return da > 0 ? -1 : 1;
+                const na = (a.member && a.member.name) || a.rec.memberName || '';
+                const nb = (b.member && b.member.name) || b.rec.memberName || '';
+                return String(na).localeCompare(String(nb), 'bn');
+            });
+            return rows;
+        }
+ 
+        function colRenderList() {
+            const head = document.getElementById('colListHead');
+            const body = document.getElementById('colListBody');
+            const badge = document.getElementById('colCountBadge');
+            const more = document.getElementById('colMoreWrap');
+            if (!head || !body) return;
+ 
+            const rows = colCollectRows();
+            if (badge) badge.innerText = `দেখানো হচ্ছে: ${Math.min(rows.length, colLimit)} / ${rows.length}`;
+ 
+            const th = 'padding:8px 10px; border:1px solid #cbd5e1; background:#e3f2fd; color:#1e3c72; text-align:left; white-space:nowrap;';
+            head.innerHTML = `<tr>${['ধরন', 'হিসাব নং', 'সদস্য', 'তারিখ', 'কিস্তি', 'জমা / পরিশোধিত', 'বাকি', 'আজকের কিস্তি', 'বকেয়া', 'অবস্থা', 'অ্যাকশন']
+                .map(h => `<th style="${th}">${h}</th>`).join('')}</tr>`;
+ 
+            if (rows.length === 0) {
+                body.innerHTML = `<tr><td colspan="11" style="padding:18px; text-align:center; color:#64748b;">কোনো হিসাব পাওয়া যায়নি। রিফ্রেশ চাপুন অথবা সার্চ করুন।</td></tr>`;
+                if (more) more.style.display = 'none';
+                return;
+            }
+ 
+            const selNo = colSelected ? colRecNo(colSelected.kind, colSelected.rec) : '';
+            const tdBase = 'padding:6px 10px; border:1px solid #cbd5e1; vertical-align:top; white-space:nowrap;';
+            let html = '';
+            rows.slice(0, colLimit).forEach(x => {
+                const no = colRecNo(x.kind, x.rec);
+                const name = (x.member && x.member.name) || x.rec.memberName || '-';
+                const typeLabel = COL_TYPE_LABELS[colTypeKeyOf(x.kind, x.rec)] || x.rec.savingsType || x.rec.loanType || x.rec.depositType || '-';
+                let cols;
+                let red = false;
+                if (x.kind === 'deposit') {
+                    cols = [
+                        typeLabel, no, `<b>${colEsc(name)}</b><br>${colEsc(x.rec.accNumber)}`, colDate(x.rec.date),
+                        '-', colMoney(x.rec.amount), '-', '-', '-', 'ডিপোজিট'
+                    ];
+                } else {
+                    const sch = colSchedule(x.kind, x.rec);
+                    const info = x.info;
+                    red = info.overdue > 0;
+                    const startDate = x.kind === 'loan' ? x.rec.disbursementDate : x.rec.date;
+                    const remainingText = x.kind === 'loan'
+                        ? (sch.interestOnly ? `মূল ${colMoney(x.rec.loanAmount)}` : colMoney(info.remaining))
+                        : (info.remaining === Infinity ? '-' : colMoney(info.remaining));
+                    const status = info.done ? 'সম্পন্ন' : (red ? 'বকেয়া' : (info.dueToday > 0 ? 'আজ প্রদেয়' : 'নিয়মিত'));
+                    cols = [
+                        typeLabel, no, `<b>${colEsc(name)}</b><br>${colEsc(x.rec.accNumber)}`, colDate(startDate),
+                        colMoney(sch.inst), colMoney(sch.paid), remainingText,
+                        info.dueToday > 0 ? colMoney(info.dueToday) : '-',
+                        red ? `${colMoney(info.overdue)}<br>(${info.overdueInstallments} কিস্তি)` : '-',
+                        status
+                    ];
+                }
+                const rowStyle = (red ? 'background:#fef2f2; color:#b91c1c; font-weight:bold;' : '') + (no === selNo ? ' outline:2px solid #f59e0b;' : '');
+                html += `<tr style="${rowStyle}">` + cols.map(c => `<td style="${tdBase}">${c}</td>`).join('') +
+                    `<td style="${tdBase}"><button type="button" onclick="colSelect('${x.kind}','${colEsc(no)}')" style="padding:6px 14px; background:${red ? '#dc2626' : '#1e3c72'}; color:white; border:none; border-radius:6px; cursor:pointer; font-weight:bold;">নির্বাচন</button></td></tr>`;
+            });
+            body.innerHTML = html;
+            if (more) more.style.display = rows.length > colLimit ? 'block' : 'none';
+        }
+ 
+        function colShowMore() {
+            colLimit += 200;
+            colRenderList();
+        }
+ 
+        function colOnGroupChange() {
+            colFillTypeOptions();
+            colLimit = 200;
+            colRenderList();
+        }
+ 
+        function colOnTypeChange() {
+            colLimit = 200;
+            colRenderList();
+        }
+ 
+        // ---------- রিফ্রেশ ----------
+        async function colRefresh(isAuto) {
+            if (isColBusy) return;
+            isColBusy = true;
+            const btn = document.getElementById('colRefreshBtn');
+            const orig = btn ? btn.innerText : 'রিফ্রেশ';
+            if (btn) { btn.disabled = true; btn.innerText = 'লোড হচ্ছে...'; }
+            try {
+                await colLoadPortfolio();
+                colSearchResult = null;
+                colSelected = null;
+                const panel = document.getElementById('colPanel');
+                if (panel) panel.innerHTML = '';
+                const run = document.getElementById('colRunDate');
+                if (run) run.value = colRunDate;
+                const s = document.getElementById('colSearchInput');
+                if (s) s.value = '';
+                colLimit = 200;
+                colRenderStats();
+                colRenderList();
+                if (!isAuto && colMembers.size === 0) {
+                    alert('আপনার আন্ডারে কোনো সদস্য পাওয়া যায়নি।');
+                }
+            } catch (e) {
+                console.error(e);
+                alert('তথ্য লোড করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+            } finally {
+                isColBusy = false;
+                if (btn) { btn.disabled = false; btn.innerText = orig; }
+            }
+        }
+ 
+        // ---------- সার্চ ----------
+        function colResolveSearch(token) {
+            const t = loanBanglaDigitsToEnglish(token).trim();
+            if (!t) return null;
+            const empty = { savings: [], loans: [], deposits: [] };
+ 
+            const s = colSavings.find(x => colRecNo('savings', x) === t);
+            if (s) return Object.assign({}, empty, { kind: 'savings', savings: [s], member: colMembers.get(String(s.accNumber || '').trim()) });
+ 
+            const l = colLoans.find(x => colRecNo('loan', x) === t ||
+                String(x.applicationNumber || '') === t || String(x.txnNumber || '').toUpperCase() === t.toUpperCase());
+            if (l) return Object.assign({}, empty, { kind: 'loan', loans: [l], member: colMembers.get(String(l.accNumber || '').trim()) });
+ 
+            const d = colDeposits.find(x => colRecNo('deposit', x) === t);
+            if (d) return Object.assign({}, empty, { kind: 'deposit', deposits: [d], member: colMembers.get(String(d.accNumber || '').trim()) });
+ 
+            for (const m of colMembers.values()) {
+                if (m.accNumber === t || loanBanglaDigitsToEnglish(m.nid) === t) {
+                    return {
+                        kind: 'member', member: m,
+                        savings: colSavings.filter(x => String(x.accNumber || '').trim() === m.accNumber),
+                        loans: colLoans.filter(x => String(x.accNumber || '').trim() === m.accNumber),
+                        deposits: colDeposits.filter(x => String(x.accNumber || '').trim() === m.accNumber)
+                    };
+                }
+            }
+            return null;
+        }
+ 
+        // পাওয়া না গেলে কারণ জানায়: আন্ডারে নেই, নাকি আসলেই নেই
+        async function colExplainNotFound(token) {
+            const t = loanBanglaDigitsToEnglish(token).trim();
+            try {
+                const members = await refreshSomitiMembersCache(false);
+                const m = (members || []).find(x =>
+                    String(x.accNumber || x.id || '').trim() === t ||
+                    loanBanglaDigitsToEnglish((x.member && x.member.nid) || x.nid || '') === t);
+                if (m) return 'এই সদস্য আপনার আন্ডারে নেই, তাই কালেকশন করা যাবে না।';
+                const checks = await Promise.all(['savings', 'loan_accounts', 'deposits'].map(c => window.getDoc(window.doc(window.db, c, t))));
+                if (checks.some(s => s.exists())) return 'এই হিসাব আপনার আন্ডারের সদস্যের নয়, তাই কালেকশন করা যাবে না।';
+            } catch (e) {
+                console.error(e);
+            }
+            return 'এই নম্বর দিয়ে কোনো সদস্য বা হিসাব পাওয়া যায়নি!';
+        }
+ 
+        async function colSearch() {
+            if (isColBusy) return;
+            const raw = (document.getElementById('colSearchInput').value || '').trim();
+            if (!raw) {
+                alert('অনুগ্রহ করে অ্যাকাউন্ট নম্বর, সেভিং/ডিপিএস নম্বর, ডিপোজিট নম্বর বা লোন নম্বর লিখুন!');
+                return;
+            }
+            const token = loanBanglaDigitsToEnglish(raw).split(/[\s,;،।]+/).filter(Boolean)[0];
+ 
+            isColBusy = true;
+            try {
+                let result = colResolveSearch(token);
+                if (!result) {
+                    // নতুন হিসাব খোলা হয়ে থাকতে পারে, একবার নতুন করে লোড করে আবার খোঁজে
+                    await colLoadPortfolio();
+                    colRenderStats();
+                    result = colResolveSearch(token);
+                }
+                if (!result) {
+                    colSearchResult = null;
+                    colRenderList();
+                    alert(await colExplainNotFound(token));
+                    return;
+                }
+ 
+                colSearchResult = result;
+                const groupSel = document.getElementById('colGroupSelect');
+                if (result.kind === 'loan') groupSel.value = 'loan';
+                else if (result.kind === 'savings' || result.kind === 'deposit') groupSel.value = 'savings';
+                else if (groupSel.value === 'savings' && result.savings.length + result.deposits.length === 0 && result.loans.length > 0) groupSel.value = 'loan';
+                else if (groupSel.value === 'loan' && result.loans.length === 0 && result.savings.length + result.deposits.length > 0) groupSel.value = 'savings';
+                colFillTypeOptions();
+                colLimit = 200;
+                colSelected = null;
+                document.getElementById('colPanel').innerHTML = '';
+                colRenderList();
+ 
+                const rows = colCollectRows();
+                if (rows.length === 1) {
+                    isColBusy = false;
+                    await colSelect(rows[0].kind, colRecNo(rows[0].kind, rows[0].rec));
+                }
+            } catch (e) {
+                console.error(e);
+                alert('সার্চ করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+            } finally {
+                isColBusy = false;
+            }
+        }
+ 
+        function colClear() {
+            colSearchResult = null;
+            colSelected = null;
+            colLimit = 200;
+            const s = document.getElementById('colSearchInput');
+            if (s) s.value = '';
+            const g = document.getElementById('colGroupSelect');
+            if (g) g.value = 'savings';
+            colFillTypeOptions();
+            const panel = document.getElementById('colPanel');
+            if (panel) panel.innerHTML = '';
+            colRenderList();
+        }
+ 
+        // ---------- কালেকশন প্যানেল ----------
+        function colCallButton(number) {
+            const digits = loanBanglaDigitsToEnglish(String(number || '')).replace(/[^\d+]/g, '');
+            if (!digits) return '';
+            return `<a href="tel:${digits}" style="display:inline-block; margin-left:8px; padding:3px 12px; background:#16a34a; color:white; border-radius:6px; text-decoration:none; font-size:12px; font-weight:bold;">📞 কল</a>`;
+        }
+ 
+        function colTile(label, value, tone) {
+            let bg = '#f8fafc', border = '#e2e8f0', color = '#0f172a';
+            if (tone === 'green') { bg = '#f0fdf4'; border = '#bbf7d0'; color = '#15803d'; }
+            else if (tone === 'blue') { bg = '#eff6ff'; border = '#bfdbfe'; color = '#1d4ed8'; }
+            else if (tone === 'red') { bg = '#fef2f2'; border = '#fecaca'; color = '#b91c1c'; }
+            return `
+                <div style="background:${bg}; border:1px solid ${border}; border-radius:8px; padding:10px 12px;">
+                    <div style="font-size:12px; color:#64748b; margin-bottom:4px;">${label}</div>
+                    <div style="font-size:15px; font-weight:bold; color:${color}; word-break:break-word;">${value === '' || value === undefined || value === null ? '-' : value}</div>
+                </div>`;
+        }
+ 
+        async function colSelect(kind, no) {
+            const list = kind === 'savings' ? colSavings : (kind === 'loan' ? colLoans : colDeposits);
+            let rec = list.find(r => colRecNo(kind, r) === String(no).trim());
+            if (!rec && colSearchResult) {
+                const alt = kind === 'savings' ? colSearchResult.savings : (kind === 'loan' ? colSearchResult.loans : colSearchResult.deposits);
+                rec = alt.find(r => colRecNo(kind, r) === String(no).trim());
+            }
+            if (!rec) return;
+            colSelected = { kind, rec };
+            colRenderList();
+            colRenderPanel();
+            const panel = document.getElementById('colPanel');
+            if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+ 
+        function colRenderPanel() {
+            const panel = document.getElementById('colPanel');
+            if (!panel) return;
+            if (!colSelected) { panel.innerHTML = ''; return; }
+ 
+            const { kind, rec } = colSelected;
+            const today = colRunDate || loanTodayLocalIso();
+            const member = colMembers.get(String(rec.accNumber || '').trim()) || {
+                name: rec.memberName, mobile: rec.memberMobile, address: rec.memberAddress, status: 'Active'
+            };
+            const memberInactive = member.status === 'Inactive';
+            const no = colRecNo(kind, rec);
+ 
+            // ১) সদস্য ও গ্রান্টার
+            const grantor = (kind === 'loan' && rec.grantor) ? rec.grantor : null;
+            let html = `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:16px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                    <h4 style="margin:0 0 12px; color:#1e3c72; font-size:16px;">সদস্যের তথ্য</h4>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px;">
+                        ${colTile('সদস্যের নাম', colEsc(member.name))}
+                        ${colTile('গ্রাম / ঠিকানা', colEsc(member.address))}
+                        ${colTile('মোবাইল নাম্বার', colEsc(member.mobile) + colCallButton(member.mobile))}
+                        ${kind === 'loan'
+                            ? colTile('গ্রান্টারের নাম', colEsc(grantor ? grantor.name : '')) +
+                              colTile('গ্রান্টারের মোবাইল', colEsc(grantor ? grantor.mobile : '') + (grantor ? colCallButton(grantor.mobile) : ''))
+                            : colTile('গ্রান্টার', 'শুধু ঋণে প্রযোজ্য')}
+                    </div>
+                </div>`;
+ 
+            // ডিপোজিট: শুধু তথ্য
+            if (kind === 'deposit') {
+                html += `
+                    <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:16px;">
+                        <h4 style="margin:0 0 12px; color:#1e3c72; font-size:16px;">ডিপোজিট ${colEsc(no)}</h4>
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">
+                            ${colTile('ডিপোজিটের ধরন', colEsc(rec.depositType))}
+                            ${colTile('মেয়াদ', colEsc(rec.tenure))}
+                            ${colTile('ডিপোজিটের পরিমাণ', colTk(rec.amount), 'blue')}
+                            ${colTile('মুনাফার হার', colEsc(rec.interestRate))}
+                            ${colTile('খোলার তারিখ', colEsc(colDate(rec.date)))}
+                        </div>
+                        <div style="margin-top:14px; padding:10px 14px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; color:#92400e; font-weight:bold;">
+                            ডিপোজিট এককালীন জমা, তাই এখানে কিস্তি কালেকশন প্রযোজ্য নয়।
+                        </div>
+                    </div>`;
+                colSetPanel(panel, html);
+                return;
+            }
+ 
+            const sch = colSchedule(kind, rec);
+            const info = colDueInfo(sch, today);
+            const red = info.overdue > 0;
+            const typeLabel = COL_TYPE_LABELS[sch.typeKey] || '';
+ 
+            // ২) হিসাবের তথ্য
+            let accTiles;
+            if (kind === 'loan') {
+                accTiles =
+                    colTile('লোন নং', colEsc(no), 'blue') +
+                    colTile('ঋণের ধরন', colEsc(typeLabel)) +
+                    colTile('মোট ঋণ (মূল টাকা)', colTk(rec.loanAmount), 'blue') +
+                    colTile('সার্ভিস চার্জসহ মোট', sch.interestOnly ? 'প্রযোজ্য নয়' : colTk(rec.totalPayable), 'blue') +
+                    colTile('বিতরণের তারিখ', colEsc(colDate(rec.disbursementDate))) +
+                    colTile(sch.interestOnly ? 'মাসিক সার্ভিস চার্জ' : 'প্রতি কিস্তি', colTk(sch.inst), 'green') +
+                    colTile('এ পর্যন্ত পরিশোধ', colTk(sch.paid), 'green') +
+                    colTile(sch.interestOnly ? 'মূল ঋণ বাকি' : 'ঋণের বাকি', sch.interestOnly ? colTk(rec.loanAmount) : colTk(info.remaining), red ? 'red' : '') +
+                    colTile('মেয়াদ শেষ', colEsc(rec.maturityDate ? colDate(rec.maturityDate) : 'প্রযোজ্য নয়'));
+            } else {
+                accTiles =
+                    colTile('সেভিং/ডিপিএস নং', colEsc(no), 'blue') +
+                    colTile('সঞ্চয়ের ধরন', colEsc(typeLabel)) +
+                    colTile('খোলার তারিখ', colEsc(colDate(rec.date))) +
+                    colTile('মেয়াদ শেষ', colEsc(colDate(rec.maturityDate))) +
+                    colTile('প্রতি কিস্তি', colTk(sch.inst), 'green') +
+                    colTile('মোট কিস্তি', `${sch.count} টি`) +
+                    colTile('এ পর্যন্ত জমা', colTk(sch.paid), 'green') +
+                    colTile('মেয়াদে মোট জমার লক্ষ্য', colTk(sch.cap));
+            }
+            html += `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:16px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                    <h4 style="margin:0 0 12px; color:#1e3c72; font-size:16px;">${kind === 'loan' ? 'ঋণের' : 'সঞ্চয়ের'} তথ্য</h4>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">${accTiles}</div>
+                </div>`;
+ 
+            // ৩) বকেয়া ও আজকের প্রদেয়
+            const dueBox = `
+                <div style="background:${red ? '#fef2f2' : '#ffffff'}; padding:18px; border-radius:12px; border:2px solid ${red ? '#dc2626' : '#cbd5e1'}; margin-bottom:16px;">
+                    <h4 style="margin:0 0 12px; color:${red ? '#b91c1c' : '#1e3c72'}; font-size:16px;">${red ? '⚠ বকেয়া আছে' : 'বকেয়া ও আজকের প্রদেয়'}</h4>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">
+                        ${colTile('মোট বকেয়া', colTk(info.overdue) + (red ? ` (${info.overdueInstallments} কিস্তি)` : ''), red ? 'red' : '')}
+                        ${colTile('আজকের কিস্তি (বাকি)', colTk(info.dueToday), info.dueToday > 0 ? 'blue' : '')}
+                        ${colTile('মোট প্রদেয় (বকেয়াসহ)', colTk(info.totalDue), info.totalDue > 0 ? 'red' : 'green')}
+                        ${colTile('অগ্রিম জমা', colTk(info.advance), info.advance > 0 ? 'green' : '')}
+                    </div>
+                </div>`;
+            html += dueBox;
+ 
+            // ৪) কালেকশন বক্স
+            let notice = '';
+            let canCollect = true;
+            if (memberInactive) { notice = 'এই সদস্য ইনঅ্যাক্টিভ, তাই কালেকশন করা যাবে না।'; canCollect = false; }
+            else if (info.done) { notice = kind === 'loan' ? 'এই ঋণ সম্পূর্ণ পরিশোধ হয়েছে।' : 'মেয়াদের সব কিস্তি জমা হয়ে গেছে।'; canCollect = false; }
+            else if (sch.inst <= 0) { notice = 'কিস্তির পরিমাণ পাওয়া যায়নি, তাই কালেকশন করা যাবে না।'; canCollect = false; }
+ 
+            const extraDisabled = sch.interestOnly;
+            html += `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:2px solid #1e3c72; margin-bottom:16px; box-shadow:0 6px 18px rgba(0,0,0,0.05);">
+                    <h4 style="margin:0 0 14px; color:#1e3c72; font-size:16px;">কালেকশন</h4>
+                    ${notice ? `<div style="margin-bottom:14px; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#991b1b; font-weight:bold;">${colEsc(notice)}</div>` : ''}
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:14px; align-items:end;">
+                        <div>
+                            <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">রানিং ডেট:</label>
+                            <input type="text" readonly value="${colEsc(colDate(today))}" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                        </div>
+                        <div>
+                            <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${sch.interestOnly ? 'মাসিক সার্ভিস চার্জ' : 'কিস্তির টাকা'} (নির্ধারিত):</label>
+                            <input type="text" id="colBaseView" readonly value="${colMoney(info.base)}" style="width:100%; padding:10px 12px; border:1px solid #86efac; border-radius:8px; box-sizing:border-box; background:#dcfce7; color:#15803d; font-weight:bold;">
+                        </div>
+                        <div>
+                            <label for="colExtraInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">অতিরিক্ত টাকা:</label>
+                            <input type="number" id="colExtraInput" min="0" step="any" ${(!canCollect || extraDisabled) ? 'disabled' : ''} oninput="colOnExtraInput()" placeholder="${extraDisabled ? 'প্রযোজ্য নয়' : 'অতিরিক্ত দিলে লিখুন'}" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                        </div>
+                        <div>
+                            <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মোট আদায়:</label>
+                            <input type="text" id="colTotalView" readonly value="${colMoney(info.base)}" style="width:100%; padding:10px 12px; border:2px solid #1e3c72; border-radius:8px; box-sizing:border-box; background:#e3f2fd; color:#1e3c72; font-weight:bold; font-size:16px;">
+                        </div>
+                    </div>
+                    <div id="colExtraHint" style="margin-top:10px; font-size:13px; color:#64748b; min-height:18px;"></div>
+                    <div style="display:flex; justify-content:flex-end; gap:12px; flex-wrap:wrap; margin-top:12px;">
+                        ${(canCollect && !extraDisabled && info.totalDue > info.base + 0.004) ? `<button type="button" onclick="colFillAllDue()" style="padding:11px 18px; background:#dc2626; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">সব বকেয়াসহ আদায়</button>` : ''}
+                        <button type="button" onclick="colCloseSelection()" style="padding:11px 20px; background:#6c757d; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">ক্লিয়ার</button>
+                        ${canCollect ? `<button type="button" id="colSaveBtn" onclick="colSave()" style="padding:11px 30px; background:#28a745; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold; font-size:16px;">আদায় সেভ করুন</button>` : ''}
+                    </div>
+                </div>`;
+            colSetPanel(panel, html);
+        }
+ 
+        function colSetPanel(panel, html) {
+            panel.innerHTML = html;
+        }
+ 
+        function colReadExtra() {
+            const v = parseFloat(document.getElementById('colExtraInput')?.value || '0');
+            return Number.isNaN(v) || v < 0 ? 0 : colR2(v);
+        }
+ 
+        function colOnExtraInput() {
+            if (!colSelected || colSelected.kind === 'deposit') return;
+            const sch = colSchedule(colSelected.kind, colSelected.rec);
+            const info = colDueInfo(sch, colRunDate || loanTodayLocalIso());
+            const extra = colReadExtra();
+            const total = colR2(info.base + extra);
+            const totalEl = document.getElementById('colTotalView');
+            const hintEl = document.getElementById('colExtraHint');
+            if (totalEl) totalEl.value = colMoney(total);
+            if (hintEl) {
+                if (info.remaining !== Infinity && total > info.remaining + 0.004) {
+                    hintEl.style.color = '#b91c1c';
+                    hintEl.innerText = `সর্বোচ্চ আদায়যোগ্য ${colTk(info.remaining)}। এর বেশি নেওয়া যাবে না।`;
+                } else if (extra > 0) {
+                    hintEl.style.color = '#15803d';
+                    hintEl.innerText = `কিস্তি ${colTk(info.base)} + অতিরিক্ত ${colTk(extra)} = মোট ${colTk(total)}`;
+                } else {
+                    hintEl.innerText = '';
+                }
+            }
+        }
+ 
+        function colFillAllDue() {
+            if (!colSelected) return;
+            const sch = colSchedule(colSelected.kind, colSelected.rec);
+            const info = colDueInfo(sch, colRunDate || loanTodayLocalIso());
+            let extra = colR2(Math.max(0, info.totalDue - info.base));
+            if (info.remaining !== Infinity) extra = Math.min(extra, colR2(Math.max(0, info.remaining - info.base)));
+            const el = document.getElementById('colExtraInput');
+            if (el) el.value = extra > 0 ? extra : '';
+            colOnExtraInput();
+        }
+ 
+        function colCloseSelection() {
+            colSelected = null;
+            const panel = document.getElementById('colPanel');
+            if (panel) panel.innerHTML = '';
+            colRenderList();
+        }
+ 
+        // ---------- কালেকশন সেভ (একটি ট্রানজেকশনে) ----------
+        //  • অন্য কেউ ইতিমধ্যে একই হিসাবে আদায় করে ফেললে (জমা বদলে গেলে) আটকায়, ডাবল আদায় হয় না
+        //  • ট্রানজ্যাকশন নম্বর ইউজারের নিজস্ব দৈনিক কাউন্টারে (collection_daily) তৈরি, তাই ১০০০ ইউজার একসাথে সেভ দিলেও
+        //    কাউন্টার নিয়ে টানাটানি হয় না এবং নম্বর ডুপ্লিকেট হয় না
+        //  • একই ডকুমেন্টে আজকের মোট আদায়ও জমা হয়
+        async function colCollectTx(kind, accNo, extra, loadedPaid, scope, runDate) {
+            const col = kind === 'savings' ? 'savings' : 'loan_accounts';
+            return await window.runTransaction(window.db, async (tx) => {
+                const accRef = window.doc(window.db, col, accNo);
+                const accSnap = await tx.get(accRef);
+                if (!accSnap.exists()) throw new Error('COL_MISSING');
+                const acc = accSnap.data() || {};
+                if (!colIsOpen(acc)) throw new Error('COL_CLOSED');
+ 
+                const sch = colSchedule(kind, acc);
+                if (Math.abs(sch.paid - loadedPaid) > 0.004) throw new Error('COL_CONFLICT');
+                const info = colDueInfo(sch, runDate);
+                if (sch.inst <= 0) throw new Error('COL_NO_INSTALLMENT');
+                if (info.done) throw new Error('COL_DONE');
+                if (sch.interestOnly && extra > 0) throw new Error('COL_NO_EXTRA');
+ 
+                const base = info.base;
+                const total = colR2(base + extra);
+                if (total <= 0) throw new Error('COL_ZERO');
+                if (info.remaining !== Infinity && total > info.remaining + 0.004) {
+                    const err = new Error('COL_OVER');
+                    err.remaining = info.remaining;
+                    throw err;
+                }
+ 
+                const newPaid = colR2(sch.paid + total);
+                const willClose = kind === 'loan' && !sch.interestOnly && newPaid >= sch.cap - 0.004;
+                const completed = kind === 'savings' && newPaid >= sch.cap - 0.004 && sch.cap > 0;
+ 
+                let appRef = null;
+                let appSnap = null;
+                if (willClose && acc.applicationNumber) {
+                    appRef = window.doc(window.db, "loans", String(acc.applicationNumber));
+                    appSnap = await tx.get(appRef);
+                }
+ 
+                const userKey = colUserKey(scope.userId);
+                const ymd = colYmd(runDate);
+                const dailyRef = window.doc(window.db, "collection_daily", `${userKey}_${ymd}`);
+                const dailySnap = await tx.get(dailyRef);
+                const d = dailySnap.exists() ? (dailySnap.data() || {}) : {};
+ 
+                let seq = (parseInt(d.seq, 10) || 0) + 1;
+                let txnNumber = '';
+                let txnRef = null;
+                let free = false;
+                for (let i = 0; i < 20; i++) {
+                    txnNumber = `COL-${ymd}-${userKey}-${String(seq).padStart(4, '0')}`;
+                    txnRef = window.doc(window.db, "collection_transactions", txnNumber);
+                    const ts = await tx.get(txnRef);
+                    if (!ts.exists()) { free = true; break; }
+                    seq += 1;
+                }
+                if (!free) throw new Error('COL_TXN_NUMBER');
+ 
+                const nowIso = new Date().toISOString();
+                const mem = colMembers.get(String(acc.accNumber || '').trim()) || {};
+ 
+                // ১) ট্রানজ্যাকশন রেকর্ড
+                tx.set(txnRef, {
+                    txnNumber: txnNumber,
+                    date: runDate,
+                    collectionType: kind === 'savings' ? 'সঞ্চয়' : 'ঋণ',
+                    kind: kind,
+                    accountTypeKey: sch.typeKey,
+                    accountTypeLabel: COL_TYPE_LABELS[sch.typeKey] || '',
+                    accountNumber: accNo,
+                    applicationNumber: acc.applicationNumber || '',
+                    memberAcc: acc.accNumber || '',
+                    nid: acc.nid || '',
+                    memberName: acc.memberName || mem.name || '',
+                    scheduledInstallment: sch.inst,
+                    baseAmount: base,
+                    extraAmount: extra,
+                    totalAmount: total,
+                    paidBefore: sch.paid,
+                    paidAfter: newPaid,
+                    overdueBefore: info.overdue,
+                    dueTodayBefore: info.dueToday,
+                    remainingAfter: info.remaining === Infinity ? null : colR2(Math.max(0, info.remaining - total)),
+                    closed: !!willClose,
+                    branch: acc.branch || '',
+                    collectedByUserId: scope.userId,
+                    collectedByUserName: scope.userName,
+                    collectedByBranch: scope.branch,
+                    memberOwnerUserId: mem.userId || '',
+                    createdAt: nowIso
+                });
+ 
+                // ২) হিসাবের (সঞ্চয়/ঋণ) পরিশোধিত মোট
+                const accUpdate = {
+                    paidAmount: newPaid,
+                    paidInstallments: sch.inst > 0 ? Math.floor(newPaid / sch.inst + 1e-9) : 0,
+                    totalExtraAmount: colR2((Number(acc.totalExtraAmount) || 0) + extra),
+                    lastCollectionDate: runDate,
+                    lastCollectionAt: nowIso,
+                    lastTxnNumber: txnNumber,
+                    lastCollectedByUserId: scope.userId,
+                    lastCollectedByUserName: scope.userName
+                };
+                if (willClose) {
+                    accUpdate.status = 'Closed';
+                    accUpdate.closedAt = nowIso;
+                    accUpdate.closedDate = runDate;
+                }
+                if (completed) accUpdate.installmentsCompleted = true;
+                tx.update(accRef, accUpdate);
+ 
+                // ৩) ঋণ পরিশোধ শেষ হলে আবেদনও Closed (নতুন আবেদন/বিতরণ খুলে যায়)
+                if (willClose && appSnap && appSnap.exists()) {
+                    tx.update(appRef, { status: 'Closed', closedAt: nowIso, closedDate: runDate, updatedAt: nowIso });
+                }
+ 
+                // ৪) ইউজারের আজকের কাউন্টার ও মোট
+                const daily = {
+                    userId: scope.userId,
+                    userKey: userKey,
+                    date: runDate,
+                    seq: seq,
+                    count: (parseInt(d.count, 10) || 0) + 1,
+                    savingsTotal: colR2((Number(d.savingsTotal) || 0) + (kind === 'savings' ? total : 0)),
+                    loanTotal: colR2((Number(d.loanTotal) || 0) + (kind === 'loan' ? total : 0)),
+                    savingsCount: (parseInt(d.savingsCount, 10) || 0) + (kind === 'savings' ? 1 : 0),
+                    loanCount: (parseInt(d.loanCount, 10) || 0) + (kind === 'loan' ? 1 : 0),
+                    updatedAt: nowIso
+                };
+                tx.set(dailyRef, daily);
+ 
+                return { txnNumber, base, extra, total, newPaid, closed: willClose, completed, daily, accUpdate, infoBefore: info };
+            });
+        }
+ 
+        function colErrorMessage(e) {
+            const m = e && e.message;
+            if (m === 'COL_CONFLICT') return 'এই হিসাবে ইতিমধ্যে অন্য কেউ আদায় করেছেন বা তথ্য বদলে গেছে। রিফ্রেশ করে আবার দেখুন, যাতে ডাবল আদায় না হয়।';
+            if (m === 'COL_MISSING') return 'এই হিসাবটি আর পাওয়া যাচ্ছে না।';
+            if (m === 'COL_CLOSED') return 'এই হিসাব ইতিমধ্যে বন্ধ (Closed) হয়ে গেছে।';
+            if (m === 'COL_DONE') return 'এই হিসাবের সব কিস্তি ইতিমধ্যে পরিশোধ হয়েছে।';
+            if (m === 'COL_NO_INSTALLMENT') return 'কিস্তির পরিমাণ পাওয়া যায়নি।';
+            if (m === 'COL_NO_EXTRA') return 'মাসিক ইন্টারেস্ট ঋণে অতিরিক্ত টাকা নেওয়া যায় না।';
+            if (m === 'COL_ZERO') return 'আদায়ের পরিমাণ শূন্য হতে পারে না।';
+            if (m === 'COL_OVER') return `সর্বোচ্চ আদায়যোগ্য ${colTk(e.remaining)}। এর বেশি নেওয়া যাবে না।`;
+            if (m === 'COL_TXN_NUMBER') return 'ট্রানজ্যাকশন নম্বর তৈরি করা যায়নি, আবার চেষ্টা করুন।';
+            return 'আদায় সেভ করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + (m || '');
+        }
+ 
+        async function colSave() {
+            if (isColBusy) return;
+            if (!colSelected || colSelected.kind === 'deposit') return;
+            const { kind, rec } = colSelected;
+ 
+            // তারিখ বদলে গেলে (রাত ১২টা পার) আবার লোড করে নতুন দিনের হিসাবে কাজ করতে হয়
+            if (loanTodayLocalIso() !== colRunDate) {
+                alert('তারিখ বদলে গেছে। নতুন দিনের হিসাব দেখতে রিফ্রেশ চাপুন, তারপর আবার আদায় করুন।');
+                return;
+            }
+ 
+            const member = colMembers.get(String(rec.accNumber || '').trim());
+            if (member && member.status === 'Inactive') {
+                alert('এই সদস্য ইনঅ্যাক্টিভ, তাই কালেকশন করা যাবে না।');
+                return;
+            }
+ 
+            const sch = colSchedule(kind, rec);
+            const info = colDueInfo(sch, colRunDate);
+            const extra = colReadExtra();
+            const total = colR2(info.base + extra);
+ 
+            if (info.done) { alert('এই হিসাবের সব কিস্তি ইতিমধ্যে পরিশোধ হয়েছে।'); return; }
+            if (total <= 0) { alert('আদায়ের পরিমাণ শূন্য হতে পারে না!'); return; }
+            if (sch.interestOnly && extra > 0) { alert('মাসিক ইন্টারেস্ট ঋণে অতিরিক্ত টাকা নেওয়া যায় না।'); return; }
+            if (info.remaining !== Infinity && total > info.remaining + 0.004) {
+                alert(`সর্বোচ্চ আদায়যোগ্য ${colTk(info.remaining)}। এর বেশি নেওয়া যাবে না।`);
+                return;
+            }
+ 
+            const no = colRecNo(kind, rec);
+            const ok = confirm(
+                `${kind === 'loan' ? 'ঋণের' : 'সঞ্চয়ের'} আদায় সেভ করবেন?\n\n` +
+                `সদস্য: ${(member && member.name) || rec.memberName || '-'}\n` +
+                `হিসাব নং: ${no}\n` +
+                `কিস্তি: ${colTk(info.base)}\n` +
+                `অতিরিক্ত: ${colTk(extra)}\n` +
+                `মোট আদায়: ${colTk(total)}`
+            );
+            if (!ok) return;
+ 
+            isColBusy = true;
+            const btn = document.getElementById('colSaveBtn');
+            if (btn) { btn.disabled = true; btn.innerText = 'সেভ হচ্ছে...'; }
+            try {
+                const scope = colScope();
+                const res = await colCollectTx(kind, no, extra, sch.paid, scope, colRunDate);
+ 
+                Object.assign(rec, res.accUpdate);
+                colDaily = {
+                    savingsTotal: res.daily.savingsTotal, loanTotal: res.daily.loanTotal, count: res.daily.count,
+                    savingsCount: res.daily.savingsCount, loanCount: res.daily.loanCount, seq: res.daily.seq
+                };
+                if (res.closed) {
+                    colLoans = colLoans.filter(x => colRecNo('loan', x) !== no);
+                    if (colSearchResult) colSearchResult.loans = colSearchResult.loans.filter(x => colRecNo('loan', x) !== no);
+                    colSelected = null;
+                    const panel = document.getElementById('colPanel');
+                    if (panel) panel.innerHTML = '';
+                } else {
+                    colRenderPanel();
+                }
+                colRenderStats();
+                colRenderList();
+ 
+                alert(
+                    `আদায় সফলভাবে সেভ হয়েছে!\n` +
+                    `ট্রানজ্যাকশন নং: ${res.txnNumber}\n` +
+                    `মোট আদায়: ${colTk(res.total)} (কিস্তি ${colTk(res.base)} + অতিরিক্ত ${colTk(res.extra)})` +
+                    (res.closed ? `\nঋণ সম্পূর্ণ পরিশোধ হয়েছে!` : '')
+                );
+            } catch (e) {
+                console.error(e);
+                alert(colErrorMessage(e));
+            } finally {
+                isColBusy = false;
+                const b2 = document.getElementById('colSaveBtn');
+                if (b2) { b2.disabled = false; b2.innerText = 'আদায় সেভ করুন'; }
+            }
+        }
+ 
+        // ---------- মূল UI ----------
+        function colInfoInput(id, label, type) {
+            return `
+                <div>
+                    <label for="${id}" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="${type || 'text'}" id="${id}" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                </div>`;
+        }
+ 
+        async function renderCollectionUI(container) {
+            colMembers = new Map();
+            colSavings = []; colLoans = []; colDeposits = [];
+            colDaily = { savingsTotal: 0, loanTotal: 0, count: 0, savingsCount: 0, loanCount: 0, seq: 0 };
+            colSearchResult = null;
+            colSelected = null;
+            colLimit = 200;
+ 
+            container.innerHTML = `
+                <div style="background:#f8fafc; padding:24px; border-radius:14px; border:1px solid #cbd5e1;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:2px solid #1e3c72; padding-bottom:12px; margin-bottom:20px;">
+                        <div>
+                            <h3 style="margin:0; color:#1e3c72; font-size:22px;">লেনদেন — কালেকশন</h3>
+                            <p style="margin:4px 0 0; font-size:13px; color:#64748b;">আপনার আন্ডারের সদস্যদের সঞ্চয় ও ঋণের কিস্তি আদায় করুন</p>
+                        </div>
+                        <span style="background:#e3f2fd; color:#1e3c72; padding:6px 14px; border-radius:20px; font-weight:bold; font-size:13px;">COLLECTION</span>
+                    </div>
+ 
+                    <!-- সংগ্রাহক ইউজারের তথ্য -->
+                    <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:18px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin:0 0 14px; color:#1e3c72; font-size:15px;">সংগ্রাহক (লগইন ইউজার) এর তথ্য</h4>
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:12px;">
+                            ${colInfoInput('colUserId', 'ইউজার আইডি:')}
+                            ${colInfoInput('colUserName', 'ইউজার নাম:')}
+                            ${colInfoInput('colUserBranch', 'ব্রাঞ্চ:')}
+                            ${colInfoInput('colRunDate', 'রানিং ডেট:', 'date')}
+                        </div>
+                    </div>
+ 
+                    <!-- সারাংশ -->
+                    <div id="colStatsBox" style="margin-bottom:6px;"></div>
+ 
+                    <!-- সার্চ ও ফিল্টার -->
+                    <div style="background:#eef4ff; padding:16px 18px; border-radius:12px; border:1px solid #90caf9; margin-bottom:18px;">
+                        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                            <input type="text" id="colSearchInput" placeholder="সদস্য Acc নং / সেভিং-ডিপিএস নং / ডিপোজিট নং / লোন নং" style="flex:1; min-width:260px; padding:11px 14px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-size:14px;">
+                            <button type="button" onclick="colSearch()" style="padding:11px 22px; background:#1e3c72; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">সার্চ</button>
+                            <button type="button" id="colRefreshBtn" onclick="colRefresh()" style="padding:11px 20px; background:#0284c7; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">রিফ্রেশ</button>
+                            <button type="button" onclick="colClear()" style="padding:11px 18px; background:#6c757d; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">ক্লিয়ার</button>
+                        </div>
+                        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:12px;">
+                            <label for="colGroupSelect" style="font-weight:bold; color:#1e3c72; font-size:13px;">কালেকশনের ধরন:</label>
+                            <select id="colGroupSelect" onchange="colOnGroupChange()" style="padding:8px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">
+                                <option value="savings">সঞ্চয়</option>
+                                <option value="loan">ঋণ</option>
+                            </select>
+                            <label for="colTypeSelect" style="font-weight:bold; color:#1e3c72; font-size:13px;">হিসাবের ধরন:</label>
+                            <select id="colTypeSelect" onchange="colOnTypeChange()" style="padding:8px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;"></select>
+                            <span id="colCountBadge" style="background:#e0f2fe; color:#0369a1; padding:4px 12px; border-radius:16px; font-size:12px; font-weight:bold;">দেখানো হচ্ছে: 0</span>
+                        </div>
+                    </div>
+ 
+                    <!-- হিসাবের তালিকা -->
+                    <div style="background:#ffffff; padding:16px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:20px;">
+                        <div class="table-container" style="margin-bottom:0; overflow-x:auto; width:100%; border:1px solid #cbd5e1; border-radius:8px;">
+                            <table style="width:max-content; min-width:0; border-collapse:collapse; font-size:13px; table-layout:auto;">
+                                <thead id="colListHead"></thead>
+                                <tbody id="colListBody"></tbody>
+                            </table>
+                        </div>
+                        <div id="colMoreWrap" style="display:none; text-align:center; margin-top:12px;">
+                            <button type="button" onclick="colShowMore()" style="padding:9px 22px; background:#e3f2fd; color:#1e3c72; border:1px solid #90caf9; border-radius:8px; cursor:pointer; font-weight:bold;">আরও দেখান</button>
+                        </div>
+                    </div>
+ 
+                    <!-- কালেকশন প্যানেল -->
+                    <div id="colPanel"></div>
+                </div>
+            `;
+ 
+            const u = getActiveSomitiUserInfo();
+            const scope = colScope();
+            document.getElementById('colUserId').value = u.userId;
+            document.getElementById('colUserName').value = u.userName;
+            document.getElementById('colUserBranch').value = scope.isAll ? 'সকল ব্রাঞ্চ' : u.branch;
+            colRunDate = loanTodayLocalIso();
+            document.getElementById('colRunDate').value = colRunDate;
+ 
+            colFillTypeOptions();
+            colRenderStats();
+            colRenderList();
+            await colRefresh(true);
         }
 
         // =========================================================================
