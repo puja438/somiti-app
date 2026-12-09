@@ -3385,6 +3385,46 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             renderTransferSearchListTable(searchedTransferMembers);
         }
 
+       async function syncTransferredMemberToRelatedCollections(accNo, targetUser, transferredAtIso) {
+            const relatedCollections = ["deposits", "savings", "loans"];
+            const warnings = [];
+
+            for (const colName of relatedCollections) {
+                try {
+                    const snap = await window.getDocs(window.collection(window.db, colName));
+                    const updatePromises = [];
+
+                    snap.forEach(docSnap => {
+                        const data = docSnap.data() || {};
+                        const docAccNo = String(data.accNumber || '').trim();
+                        if (docAccNo === accNo) {
+                            updatePromises.push(
+                                window.setDoc(
+                                    window.doc(window.db, colName, docSnap.id),
+                                    {
+                                        userId: targetUser.userId,
+                                        userName: targetUser.userName,
+                                        branch: targetUser.branch,
+                                        transferredAt: transferredAtIso
+                                    },
+                                    { merge: true }
+                                )
+                            );
+                        }
+                    });
+
+                    if (updatePromises.length > 0) {
+                        await Promise.all(updatePromises);
+                    }
+                } catch (err) {
+                    console.error(`Error syncing ${colName} for acc ${accNo}:`, err);
+                    warnings.push(colName);
+                }
+            }
+
+            return warnings;
+        }
+
         async function executeMembersTransfer() {
             if (isTransferringMembers) return;
 
@@ -3423,19 +3463,21 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 
             const statusMap = {};
             const updatedList = [];
+            const failedModulesSet = new Set();
 
             try {
                 for (const memberItem of searchedTransferMembers) {
                     const accNo = String(memberItem.accNumber || memberItem.id || '').trim();
                     if (!accNo) continue;
 
+                    const transferredAtIso = new Date().toISOString();
                     const updatedMemberPayload = {
                         ...memberItem,
                         accNumber: accNo,
                         userId: matchedUser.userId,
                         userName: matchedUser.userName,
                         branch: matchedUser.branch,
-                        transferredAt: new Date().toISOString()
+                        transferredAt: transferredAtIso
                     };
                     delete updatedMemberPayload.id;
 
@@ -3445,15 +3487,24 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                         { merge: true }
                     );
 
+                    const warnings = await syncTransferredMemberToRelatedCollections(accNo, matchedUser, transferredAtIso);
+                    warnings.forEach(col => failedModulesSet.add(col));
+
                     updatedList.push({ id: accNo, ...updatedMemberPayload });
-                    statusMap[accNo] = `ট্রান্সফার সম্পন্ন (${matchedUser.userId})`;
+                    statusMap[accNo] = warnings.length === 0
+                        ? `ট্রান্সফার সম্পন্ন (${matchedUser.userId})`
+                        : `সদস্য আপডেট, আংশিক সতর্কতা (${warnings.join(', ')})`;
                 }
 
                 searchedTransferMembers = sortMembersByAccSerial(updatedList);
                 await refreshSomitiMembersCache(true);
                 renderTransferSearchListTable(searchedTransferMembers, statusMap);
 
-                alert(`${searchedTransferMembers.length} জন সদস্য সফলভাবে "${matchedUser.userId}" (${matchedUser.userName} — ${matchedUser.branch}) এর আন্ডারে ট্রান্সফার হয়েছে!`);
+                if (failedModulesSet.size > 0) {
+                    alert(`${searchedTransferMembers.length} জন সদস্যের তথ্য আপডেট হয়েছে, তবে এই কালেকশনগুলোতে সমস্যা হয়েছে: ${Array.from(failedModulesSet).join(', ')}`);
+                } else {
+                    alert(`${searchedTransferMembers.length} জন সদস্য এবং তাদের ডিপোজিট, সেভিংস/ডিপিএস ও লোন রেকর্ড সফলভাবে "${matchedUser.userId}" (${matchedUser.userName} — ${matchedUser.branch}) এর আন্ডারে ট্রান্সফার হয়েছে!`);
+                }
             } catch (e) {
                 console.error(e);
                 alert('সদস্য ট্রান্সফার করতে সমস্যা হয়েছে!');
