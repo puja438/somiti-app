@@ -10323,8 +10323,36 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             return { typeKey, startIso: rec.date, inst, count: n, cap: colR2(n * inst), paid, interestOnly: false };
         }
  
-        function colDueInfo(sch, todayIso) {
+        function colNextDueDate(typeKey, startIso, todayIso, maxCount) {
+            const cap = Number.isFinite(maxCount) ? maxCount : Infinity;
+            const diff = colDayNum(todayIso) - colDayNum(startIso);
+            if (Number.isNaN(diff)) return '';
+            if (typeKey === 'daily') {
+                const k = diff >= 0 ? diff + 1 : 1;
+                if (k > cap) return '';
+                const d = new Date((colDayNum(startIso) + k) * 86400000);
+                return d.toISOString().slice(0, 10);
+            }
+            if (typeKey === 'weekly') {
+                const k = diff >= 0 ? Math.floor(diff / 7) + 1 : 1;
+                if (k > cap) return '';
+                const d = new Date((colDayNum(startIso) + k * 7) * 86400000);
+                return d.toISOString().slice(0, 10);
+            }
+            for (let k = 1; k <= 1200 && k <= cap; k++) {
+                const due = loanAddMonthsToIso(startIso, k);
+                if (!due) return '';
+                if (due > todayIso) return due;
+            }
+            return '';
+        }
+
+        function colDueInfo(sch, todayIso, lastColDate) {
             const { through, before } = colInstallmentsDue(sch.typeKey, sch.startIso, todayIso, sch.count);
+            const isScheduledDay = through > before;
+            const collectedToday = !!lastColDate && String(lastColDate).trim() === String(todayIso).trim();
+            const isStartDay = !!sch.startIso && String(sch.startIso).trim() === String(todayIso).trim();
+
             const expToday = Math.min(through * sch.inst, sch.cap);
             const expPrev = Math.min(before * sch.inst, sch.cap);
             const overdue = colR2(Math.max(0, expPrev - sch.paid));
@@ -10333,13 +10361,23 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             const advance = colR2(Math.max(0, sch.paid - expToday));
             const infinite = sch.cap === Infinity;
             const remaining = infinite ? Infinity : colR2(Math.max(0, sch.cap - sch.paid));
-            const base = infinite ? sch.inst : colR2(Math.min(sch.inst, remaining));
+            const done = !infinite && remaining <= 0.004;
+
+            // আজ নির্ধারিত কিস্তির দিন হলে এবং আজ এখনো আদায় না হয়ে থাকলে নির্ধারিত কিস্তি বসবে;
+            // অন্যথায় (আজ একবার জমা হয়ে গেলে বা মাঝের দিনে/সপ্তাহে/মাসে) নির্ধারিত কিস্তি 0 থাকবে, শুধু অতিরিক্ত ঘরে লেখা যাবে
+            const allowRegular = !done && !isStartDay && isScheduledDay && !collectedToday;
+            const base = allowRegular
+                ? (infinite ? sch.inst : colR2(Math.min(sch.inst, remaining)))
+                : 0;
+            const nextDueDate = done ? '' : colNextDueDate(sch.typeKey, sch.startIso, todayIso, sch.count);
+
             return {
                 overdue, dueToday, totalDue, advance, remaining, base,
+                allowRegular, isScheduledDay, collectedToday, nextDueDate,
                 overdueInstallments: sch.inst > 0 ? Math.ceil(overdue / sch.inst - 1e-9) : 0,
                 paidInstallments: sch.inst > 0 ? Math.floor(sch.paid / sch.inst + 1e-9) : 0,
-                isDueToday: through > before,
-                done: !infinite && remaining <= 0.004
+                isDueToday: isScheduledDay,
+                done
             };
         }
  
@@ -10456,7 +10494,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 const k = colTypeKeyOf('savings', r);
                 if (st.savingsByType[k] !== undefined) st.savingsByType[k]++;
                 st.savingsPaid += colR2(r.paidAmount);
-                const info = colDueInfo(colSchedule('savings', r), todayIso);
+                const info = colDueInfo(colSchedule('savings', r), todayIso, r.lastCollectionDate);
                 st.dueTodaySavings += info.dueToday;
                 st.overdueSavings += info.overdue;
                 if (info.overdue > 0) st.overdueAccounts++;
@@ -10468,7 +10506,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 st.loanDisbursed += Number(r.loanAmount) || 0;
                 const sch = colSchedule('loan', r);
                 st.loanOutstanding += sch.interestOnly ? (Number(r.loanAmount) || 0) : colR2(Math.max(0, sch.cap - sch.paid));
-                const info = colDueInfo(sch, todayIso);
+                const info = colDueInfo(sch, todayIso, r.lastCollectionDate);
                 st.dueTodayLoan += info.dueToday;
                 st.overdueLoan += info.overdue;
                 if (info.overdue > 0) st.overdueAccounts++;
@@ -10558,7 +10596,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
  
             rows.forEach(x => {
                 x.member = colMembers.get(String(x.rec.accNumber || '').trim()) || null;
-                x.info = x.kind === 'deposit' ? null : colDueInfo(colSchedule(x.kind, x.rec), today);
+                x.info = x.kind === 'deposit' ? null : colDueInfo(colSchedule(x.kind, x.rec), today, x.rec.lastCollectionDate);
             });
  
             // সাজানো: বকেয়া আগে, তারপর আজকের প্রদেয়, তারপর নাম
@@ -10878,7 +10916,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             }
  
             const sch = colSchedule(kind, rec);
-            const info = colDueInfo(sch, today);
+            const info = colDueInfo(sch, today, rec.lastCollectionDate);
             const red = info.overdue > 0;
             const typeLabel = COL_TYPE_LABELS[sch.typeKey] || '';
  
@@ -10927,16 +10965,30 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
  
             // ৪) কালেকশন বক্স
             let notice = '';
+            let extraModeNote = '';
             let canCollect = true;
             if (memberInactive) { notice = 'এই সদস্য ইনঅ্যাক্টিভ, তাই কালেকশন করা যাবে না।'; canCollect = false; }
             else if (info.done) { notice = kind === 'loan' ? 'এই ঋণ সম্পূর্ণ পরিশোধ হয়েছে।' : 'মেয়াদের সব কিস্তি জমা হয়ে গেছে।'; canCollect = false; }
             else if (sch.inst <= 0) { notice = 'কিস্তির পরিমাণ পাওয়া যায়নি, তাই কালেকশন করা যাবে না।'; canCollect = false; }
- 
+            else if (!info.allowRegular) {
+                if (sch.interestOnly) {
+                    notice = info.collectedToday
+                        ? `আজকের মাসিক ইন্টারেস্ট ইতিমধ্যে জমা হয়েছে। পরবর্তী নির্ধারিত তারিখ: ${colDate(info.nextDueDate)}`
+                        : `আজ মাসিক ইন্টারেস্ট জমার নির্ধারিত তারিখ নয়। পরবর্তী নির্ধারিত তারিখ: ${colDate(info.nextDueDate)}`;
+                    canCollect = false;
+                } else {
+                    extraModeNote = info.collectedToday
+                        ? `আজকের নির্ধারিত কিস্তি ইতিমধ্যে জমা হয়েছে। আজ আবার জমা দিতে চাইলে নিচের "অতিরিক্ত টাকা" ঘরে লিখে জমা দিন। (পরবর্তী কিস্তির তারিখ: ${colDate(info.nextDueDate)})`
+                        : `আজ নির্ধারিত কিস্তির তারিখ নয় (পরবর্তী কিস্তির তারিখ: ${colDate(info.nextDueDate)})। আজ জমা দিতে চাইলে নিচের "অতিরিক্ত টাকা" ঘরে লিখে জমা দিন।`;
+                }
+            }
+
             const extraDisabled = sch.interestOnly;
             html += `
                 <div style="background:#ffffff; padding:18px; border-radius:12px; border:2px solid #1e3c72; margin-bottom:16px; box-shadow:0 6px 18px rgba(0,0,0,0.05);">
                     <h4 style="margin:0 0 14px; color:#1e3c72; font-size:16px;">কালেকশন</h4>
                     ${notice ? `<div style="margin-bottom:14px; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#991b1b; font-weight:bold;">${colEsc(notice)}</div>` : ''}
+                    ${extraModeNote ? `<div style="margin-bottom:14px; padding:10px 14px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; color:#92400e; font-weight:bold;">${colEsc(extraModeNote)}</div>` : ''}
                     <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:14px; align-items:end;">
                         <div>
                             <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">রানিং ডেট:</label>
@@ -10977,7 +11029,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         function colOnExtraInput() {
             if (!colSelected || colSelected.kind === 'deposit') return;
             const sch = colSchedule(colSelected.kind, colSelected.rec);
-            const info = colDueInfo(sch, colRunDate || loanTodayLocalIso());
+            const info = colDueInfo(sch, colRunDate || loanTodayLocalIso(), colSelected.rec.lastCollectionDate);
             const extra = colReadExtra();
             const total = colR2(info.base + extra);
             const totalEl = document.getElementById('colTotalView');
@@ -10999,7 +11051,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         function colFillAllDue() {
             if (!colSelected) return;
             const sch = colSchedule(colSelected.kind, colSelected.rec);
-            const info = colDueInfo(sch, colRunDate || loanTodayLocalIso());
+            const info = colDueInfo(sch, colRunDate || loanTodayLocalIso(), colSelected.rec.lastCollectionDate);
             let extra = colR2(Math.max(0, info.totalDue - info.base));
             if (info.remaining !== Infinity) extra = Math.min(extra, colR2(Math.max(0, info.remaining - info.base)));
             const el = document.getElementById('colExtraInput');
@@ -11030,7 +11082,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
  
                 const sch = colSchedule(kind, acc);
                 if (Math.abs(sch.paid - loadedPaid) > 0.004) throw new Error('COL_CONFLICT');
-                const info = colDueInfo(sch, runDate);
+                const info = colDueInfo(sch, runDate, acc.lastCollectionDate);
                 if (sch.inst <= 0) throw new Error('COL_NO_INSTALLMENT');
                 if (info.done) throw new Error('COL_DONE');
                 if (sch.interestOnly && extra > 0) throw new Error('COL_NO_EXTRA');
@@ -11183,7 +11235,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             }
  
             const sch = colSchedule(kind, rec);
-            const info = colDueInfo(sch, colRunDate);
+            const info = colDueInfo(sch, colRunDate, rec.lastCollectionDate);
             const extra = colReadExtra();
             const total = colR2(info.base + extra);
  
