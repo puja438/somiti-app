@@ -7963,22 +7963,25 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         function loanAprVersion(rec) {
             return String((rec && (rec.updatedAt || rec.createdAt)) || '');
         }
- 
         // ---------- ব্রাঞ্চ ভিত্তিক সীমা ----------
-        // এডমিন সব ব্রাঞ্চ দেখে; অন্য ইউজার শুধু নিজের ব্রাঞ্চ
+        const LOAN_APR_ALL_BRANCH_RE = /^\s*(সব|সকল)(\s*ব্রাঞ্চ)?\s*$|^\s*all\s*branch(es)?\s*$/i;
+
         function loanAprGetScope() {
             const u = getActiveSomitiUserInfo();
+            const branch = String(u.branch || '').trim();
             return {
-                isAdmin: u.userId === 'admin',
-                branch: String(u.branch || '').trim(),
+                isAll: u.userId === 'admin' || LOAN_APR_ALL_BRANCH_RE.test(branch),
+                branch: branch,
                 userId: u.userId || '',
                 userName: u.userName || ''
             };
         }
- 
+
         function loanAprInScope(rec, scope) {
-            if (scope.isAdmin) return true;
-            return !!scope.branch && String((rec && rec.branch) || '').trim() === scope.branch;
+            if (!scope) return false;
+            if (scope.isAll) return true;
+            if (!scope.branch) return false;
+            return String((rec && rec.branch) || '').trim() === scope.branch;
         }
  
         // ---------- সার্চ ----------
@@ -8039,11 +8042,19 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
  
         async function loanAprLoadAll() {
             const scope = loanAprGetScope();
-            if (!scope.isAdmin && !scope.branch) {
+            if (!scope.isAll && !scope.branch) {
                 loanAprAll = [];
                 return false;
             }
-            const snap = await window.getDocs(window.collection(window.db, "loans"));
+            let snap;
+            if (!scope.isAll && window.query && window.where) {
+                snap = await window.getDocs(window.query(
+                    window.collection(window.db, "loans"),
+                    window.where("branch", "==", scope.branch)
+                ));
+            } else {
+                snap = await window.getDocs(window.collection(window.db, "loans"));
+            }
             const arr = [];
             snap.forEach(d => {
                 const data = Object.assign({ id: d.id }, d.data());
@@ -8354,7 +8365,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             const u = getActiveSomitiUserInfo();
             document.getElementById('loanAprUserId').value = u.userId;
             document.getElementById('loanAprUserName').value = u.userName;
-            document.getElementById('loanAprUserBranch').value = u.userId === 'admin' ? 'সকল ব্রাঞ্চ' : u.branch;
+            const scope = loanAprGetScope();
+            document.getElementById('loanAprUserBranch').value = scope.isAll ? 'সকল ব্রাঞ্চ' : u.branch;
             document.getElementById('loanAprRunDate').value = loanTodayLocalIso();
  
             loanAprRenderTotals();
