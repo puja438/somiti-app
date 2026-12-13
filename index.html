@@ -11392,247 +11392,770 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             colRenderList();
             await colRefresh(true);
         }
-        // ================= সঞ্চয় ফেরত (Trans-2) =================
-let srRecords = [], srMembers = new Map(), srSelected = null, srBusy = false, srRunDate = '';
-function srScope() {
-    const u = getActiveSomitiUserInfo(), branch = String(u.branch || '').trim();
-    return {userId:String(u.userId || '').trim(), userName:String(u.userName || '').trim(), branch,
-        allBranch:u.userId === 'admin' || /^\s*(সব|সকল)\s*ব্রাঞ্চ\s*$|^\s*all\s*branch(es)?\s*$/i.test(branch)};
-}
-function srMoney(n) { return (Number(n)||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}); }
-function srEsc(v) { return String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
-function srToday() { return loanTodayLocalIso(); }
-function srDate(v) { return v ? loanFormatDateDisplay(v) : '-'; }
-function srIsDps(r) { return /dps|ডিপিএস/i.test(String(r.savingsType || r.savingsTypeKey || '')); }
-function srDay(v) { const p=String(v||'').split('-').map(Number); return p.length===3 && !p.some(x=>!x) ? Date.UTC(p[0],p[1]-1,p[2])/86400000 : NaN; }
+        // =========================================================================
+        // লেনদেন: সঞ্চয় ফেরত (Trans-2)
+        // নির্ভরতা: Loan-1 এর কোড (loanTodayLocalIso, loanBanglaDigitsToEnglish, loanFormatDateDisplay)
+        // ডাটা: savings (Savings-1; জমার হিসাব Trans-1 কালেকশন থেকে paidAmount এ আসে)
+        // =========================================================================
+        let srfAccounts = [];        // সার্চে পাওয়া সেভিং/ডিপিএস হিসাব
+        let srfSelected = null;      // নির্বাচিত হিসাব
+        let srfMember = null;        // সার্চ করা সদস্যের তথ্য
+        let srfDaily = { count: 0, total: 0, seq: 0 };
+        let srfRunDate = '';
+        let isSrfBusy = false;
+ 
+        // ---------- ফেরতের নিয়ম (এখানের সংখ্যা বদলালেই নিয়ম বদলাবে) ----------
+        // মেয়াদ পূর্ণ হলে অর্জিত মুনাফার কত শতাংশ দেওয়া হবে (সাধারণত 100)
+        const SRF_MATURE_PROFIT_PERCENT = 100;
+        // মেয়াদের আগে ফেরত নিলে অর্জিত মুনাফার কত শতাংশ দেওয়া হবে (0 = কিছু না, শুধু জমা টাকা ফেরত; 100 = পুরো অর্জিত মুনাফা)
+        const SRF_EARLY_PROFIT_PERCENT = 0;
+ 
+        const SRF_PER_YEAR = { daily: 365, weekly: 52, monthly: 12 };
+        const SRF_TYPE_LABELS = { daily: 'দৈনিক', weekly: 'সাপ্তাহিক', monthly: 'মাসিক' };
+        const SRF_ALL_BRANCH_RE = /^\s*(সব|সকল)\s*ব্রাঞ্চ\s*$|^\s*all\s*branch(es)?\s*$/i;
+ 
+        function srfEsc(value) {
+            return String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+ 
+        function srfR2(n) {
+            return Math.round((Number(n) || 0) * 100) / 100;
+        }
+ 
+        function srfMoney(n) {
+            return (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        }
+ 
+        function srfTk(n) {
+            return srfMoney(n) + ' টাকা';
+        }
+ 
+        function srfDate(iso) {
+            return iso ? loanFormatDateDisplay(iso) : '-';
+        }
+ 
+        function srfDayNum(iso) {
+            const p = String(iso || '').split('-').map(Number);
+            if (p.length !== 3 || p.some(n => Number.isNaN(n))) return NaN;
+            return Date.UTC(p[0], p[1] - 1, p[2]) / 86400000;
+        }
+ 
+        function srfUserKey(userId) {
+            return String(userId || '').replace(/[^A-Za-z0-9]/g, '') || 'U';
+        }
+ 
+        function srfYmd(iso) {
+            return String(iso || '').replace(/-/g, '');
+        }
+ 
+        function srfNo(rec) {
+            return String((rec && (rec.savingsAccNumber || rec.id)) || '').trim();
+        }
+ 
+        function srfIsClosed(rec) {
+            return (rec && rec.status) === 'Closed';
+        }
+ 
+        function srfVersion(rec) {
+            return String((rec && (rec.updatedAt || rec.createdAt)) || '');
+        }
+ 
+        // ---------- ইউজার ও ব্রাঞ্চ সীমা ----------
+        function srfScope() {
+            const u = getActiveSomitiUserInfo();
+            const branch = String(u.branch || '').trim();
+            return {
+                isAll: u.userId === 'admin' || SRF_ALL_BRANCH_RE.test(branch),
+                userId: String(u.userId || '').trim(),
+                userName: u.userName || '',
+                branch: branch
+            };
+        }
+ 
+        function srfInScope(rec, scope) {
+            if (scope.isAll) return true;
+            return !!scope.branch && String((rec && rec.branch) || '').trim() === scope.branch;
+        }
+ 
+        // ---------- ফেরতের হিসাব ----------
+        // জমা (মূল) = এ পর্যন্ত আদায় হওয়া মোট টাকা (paidAmount)
+        // অর্জিত মুনাফা = কিস্তি x (হার/100) x (m x (m+1) / 2) ÷ বছরে কিস্তির সংখ্যা  (m = জমা ÷ কিস্তি)
+        //   (Savings-1 এ মুনাফা যে সূত্রে হিসাব হয় এটা সেই একই সূত্র, শুধু পুরো n এর বদলে আসলে যত কিস্তি জমা হয়েছে তত)
+        // প্রদেয় মুনাফা = অর্জিত মুনাফা x নিয়মের শতাংশ (মেয়াদ পূর্ণ / মেয়াদের আগে)
+        // মোট ফেরত = জমা + প্রদেয় মুনাফা - কর্তন
+        function srfCompute(rec, todayIso, deduction) {
+            const typeKey = rec.savingsTypeKey || ({ 'দৈনিক': 'daily', 'সাপ্তাহিক': 'weekly', 'মাসিক': 'monthly' })[rec.savingsType] || '';
+            const inst = Number(rec.installmentAmount) || 0;
+            const principal = srfR2(rec.paidAmount);
+            const rate = Number(rec.interestPercent) || (parseFloat(loanBanglaDigitsToEnglish(rec.interestRate || '').replace(/[^\d.]/g, '')) || 0);
+            const perYear = SRF_PER_YEAR[typeKey] || 12;
+ 
+            const m = inst > 0 ? principal / inst : 0;
+            const accrued = srfR2(inst > 0 ? inst * (rate / 100) * ((m * (m + 1)) / 2) / perYear : 0);
+ 
+            const maturity = rec.maturityDate || '';
+            const matured = !!maturity && srfDayNum(todayIso) >= srfDayNum(maturity);
+            const percent = matured ? SRF_MATURE_PROFIT_PERCENT : SRF_EARLY_PROFIT_PERCENT;
+            const profitPaid = srfR2(accrued * percent / 100);
+ 
+            const ded = srfR2(Math.max(0, Number(deduction) || 0));
+            const gross = srfR2(principal + profitPaid);
+            const total = srfR2(gross - ded);
+            const daysLeft = maturity ? Math.max(0, Math.round(srfDayNum(maturity) - srfDayNum(todayIso))) : 0;
+ 
+            return { typeKey, inst, principal, rate, perYear, installmentsPaid: m, accrued, matured, percent, profitPaid, deduction: ded, gross, total, daysLeft, refundType: matured ? 'maturity' : 'early' };
+        }
+ 
+        // ---------- ডাটা আনা ----------
+        async function srfFetchByAcc(accNo) {
+            let snap;
+            if (window.query && window.where) {
+                snap = await window.getDocs(window.query(window.collection(window.db, "savings"), window.where("accNumber", "==", accNo)));
+            } else {
+                snap = await window.getDocs(window.collection(window.db, "savings"));
+            }
+            const out = [];
+            snap.forEach(d => {
+                const data = d.data() || {};
+                if (String(data.accNumber || '').trim() === accNo) out.push(Object.assign({ id: d.id }, data));
+            });
+            return out;
+        }
+ 
+        function srfSortAccounts(arr) {
+            return arr.sort((a, b) => {
+                if (srfIsClosed(a) !== srfIsClosed(b)) return srfIsClosed(a) ? 1 : -1;
+                const da = String(a.date || '');
+                const db = String(b.date || '');
+                if (da !== db) return da < db ? 1 : -1;
+                return (parseInt(srfNo(b), 10) || 0) - (parseInt(srfNo(a), 10) || 0);
+            });
+        }
+ 
+        // সেভিং/ডিপিএস নং সরাসরি, অথবা সদস্যের Acc নং / NID দিয়ে
+        async function srfLookup(token) {
+            const t = loanBanglaDigitsToEnglish(token).trim();
+            if (!t) return { accounts: [], member: null };
+ 
+            const direct = await window.getDoc(window.doc(window.db, "savings", t));
+            if (direct.exists()) {
+                const rec = Object.assign({ id: direct.id }, direct.data());
+                return { accounts: [rec], member: await srfLoadMember(String(rec.accNumber || '').trim()) };
+            }
+ 
+            const members = await refreshSomitiMembersCache(false);
+            const m = (members || []).find(x =>
+                String(x.accNumber || x.id || '').trim() === t ||
+                loanBanglaDigitsToEnglish(String((x.member && x.member.nid) || x.nid || '')).trim() === t);
+            if (!m) return { accounts: [], member: null };
+            const acc = String(m.accNumber || m.id || '').trim();
+            return { accounts: await srfFetchByAcc(acc), member: srfMemberInfo(m, acc) };
+        }
+ 
+        function srfMemberInfo(m, acc) {
+            const mem = m.member || {};
+            return {
+                accNumber: acc,
+                name: mem.name || m.name || '',
+                mobile: mem.mobile || m.mobile || '',
+                address: mem.address || m.address || '',
+                nid: mem.nid || m.nid || '',
+                fatherName: mem.fatherName || ''
+            };
+        }
+ 
+        async function srfLoadMember(acc) {
+            try {
+                const s = await window.getDoc(window.doc(window.db, "members", acc));
+                if (s.exists()) return srfMemberInfo(s.data(), acc);
+            } catch (e) {
+                console.error(e);
+            }
+            return null;
+        }
+ 
+        async function srfLoadDaily(scope, runDate) {
+            const ref = window.doc(window.db, "refund_daily", `${srfUserKey(scope.userId)}_${srfYmd(runDate)}`);
+            const s = await window.getDoc(ref);
+            const d = s.exists() ? (s.data() || {}) : {};
+            return { count: Number(d.count) || 0, total: Number(d.total) || 0, seq: Number(d.seq) || 0 };
+        }
+ 
+        // ---------- ফেরত দেওয়া (একটি ট্রানজেকশনে) ----------
+        //  • একই হিসাব দুবার ফেরত হয় না (স্ট্যাটাস Active কি না সেভের মুহূর্তে যাচাই)
+        //  • ইতিমধ্যে অন্য কেউ কালেকশন/এডিট করে ফেললে (জমা বা সংস্করণ বদলালে) আটকায়
+        //  • ফেরতের হিসাব ডাটাবেজের সর্বশেষ তথ্য দিয়ে আবার করা হয়
+        //  • ট্রানজ্যাকশন নম্বর ইউজারের নিজস্ব দৈনিক কাউন্টারে, তাই অনেক ইউজারে ডুপ্লিকেট বা ভিড় হয় না
+        async function srfRefundTx(accNo, loadedPaid, loadedVersion, deduction, scope, runDate) {
+            return await window.runTransaction(window.db, async (tx) => {
+                const ref = window.doc(window.db, "savings", accNo);
+                const snap = await tx.get(ref);
+                if (!snap.exists()) throw new Error('SRF_MISSING');
+                const acc = snap.data() || {};
+ 
+                if (!srfInScope(acc, scope)) throw new Error('SRF_BRANCH');
+                if (srfIsClosed(acc)) throw new Error('SRF_CLOSED');
+                if (Math.abs(srfR2(acc.paidAmount) - loadedPaid) > 0.004 || srfVersion(acc) !== loadedVersion) {
+                    throw new Error('SRF_CONFLICT');
+                }
+ 
+                const calc = srfCompute(acc, runDate, deduction);
+                if (calc.principal <= 0) throw new Error('SRF_NO_DEPOSIT');
+                if (calc.deduction > calc.gross + 0.004) throw new Error('SRF_BAD_DEDUCTION');
+ 
+                const userKey = srfUserKey(scope.userId);
+                const ymd = srfYmd(runDate);
+                const dailyRef = window.doc(window.db, "refund_daily", `${userKey}_${ymd}`);
+                const dailySnap = await tx.get(dailyRef);
+                const d = dailySnap.exists() ? (dailySnap.data() || {}) : {};
+ 
+                let seq = (parseInt(d.seq, 10) || 0) + 1;
+                let txnNumber = '';
+                let txnRef = null;
+                let free = false;
+                for (let i = 0; i < 20; i++) {
+                    txnNumber = `SRF-${ymd}-${userKey}-${String(seq).padStart(4, '0')}`;
+                    txnRef = window.doc(window.db, "savings_refunds", txnNumber);
+                    const ts = await tx.get(txnRef);
+                    if (!ts.exists()) { free = true; break; }
+                    seq += 1;
+                }
+                if (!free) throw new Error('SRF_TXN_NUMBER');
+ 
+                const nowIso = new Date().toISOString();
+ 
+                // ১) ফেরতের রেকর্ড
+                tx.set(txnRef, {
+                    txnNumber: txnNumber,
+                    savingsAccNumber: accNo,
+                    memberAcc: acc.accNumber || '',
+                    nid: acc.nid || '',
+                    memberName: acc.memberName || '',
+                    branch: acc.branch || '',
+                    savingsTypeKey: calc.typeKey,
+                    savingsType: acc.savingsType || SRF_TYPE_LABELS[calc.typeKey] || '',
+                    openingDate: acc.date || '',
+                    maturityDate: acc.maturityDate || '',
+                    refundDate: runDate,
+                    refundType: calc.refundType,
+                    installmentAmount: calc.inst,
+                    installmentsPaid: calc.inst > 0 ? Math.floor(calc.installmentsPaid + 1e-9) : 0,
+                    interestPercent: calc.rate,
+                    principalAmount: calc.principal,
+                    profitAccrued: calc.accrued,
+                    profitPercentApplied: calc.percent,
+                    profitPaid: calc.profitPaid,
+                    deductionAmount: calc.deduction,
+                    totalRefund: calc.total,
+                    refundedByUserId: scope.userId,
+                    refundedByUserName: scope.userName,
+                    refundedByBranch: scope.branch,
+                    createdAt: nowIso
+                });
+ 
+                // ২) সেভিং/ডিপিএস হিসাব বন্ধ
+                const accUpdate = {
+                    status: 'Closed',
+                    closedAt: nowIso,
+                    closedDate: runDate,
+                    refundTxnNumber: txnNumber,
+                    refundType: calc.refundType,
+                    refundPrincipal: calc.principal,
+                    refundProfit: calc.profitPaid,
+                    refundDeduction: calc.deduction,
+                    refundAmount: calc.total,
+                    refundedByUserId: scope.userId,
+                    refundedByUserName: scope.userName,
+                    updatedAt: nowIso
+                };
+                tx.update(ref, accUpdate);
+ 
+                // ৩) ইউজারের আজকের ফেরতের মোট
+                const daily = {
+                    userId: scope.userId,
+                    userKey: userKey,
+                    date: runDate,
+                    seq: seq,
+                    count: (parseInt(d.count, 10) || 0) + 1,
+                    total: srfR2((Number(d.total) || 0) + calc.total),
+                    updatedAt: nowIso
+                };
+                tx.set(dailyRef, daily);
+ 
+                return { txnNumber, calc, accUpdate, daily };
+            });
+        }
+ 
+        function srfErrorMessage(e) {
+            const m = e && e.message;
+            if (m === 'SRF_CONFLICT') return 'এই হিসাবে ইতিমধ্যে অন্য কেউ কালেকশন বা পরিবর্তন করেছেন। আবার সার্চ করে সর্বশেষ হিসাব দেখে নিন।';
+            if (m === 'SRF_CLOSED') return 'এই হিসাবের ফেরত ইতিমধ্যে দেওয়া হয়ে গেছে।';
+            if (m === 'SRF_MISSING') return 'এই হিসাবটি আর পাওয়া যাচ্ছে না।';
+            if (m === 'SRF_BRANCH') return 'এই হিসাবটি আপনার ব্রাঞ্চের নয়!';
+            if (m === 'SRF_NO_DEPOSIT') return 'এই হিসাবে কোনো টাকা জমা নেই, তাই ফেরত দেওয়ার কিছু নেই।';
+            if (m === 'SRF_BAD_DEDUCTION') return 'কর্তনের টাকা জমা ও মুনাফার মোটের বেশি হতে পারে না।';
+            if (m === 'SRF_TXN_NUMBER') return 'ট্রানজ্যাকশন নম্বর তৈরি করা যায়নি, আবার চেষ্টা করুন।';
+            return 'ফেরত দিতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + (m || '');
+        }
+ 
+        // ---------- UI সহায়ক ----------
+        function srfTile(label, value, tone) {
+            let bg = '#f8fafc', border = '#e2e8f0', color = '#0f172a';
+            if (tone === 'green') { bg = '#f0fdf4'; border = '#bbf7d0'; color = '#15803d'; }
+            else if (tone === 'blue') { bg = '#eff6ff'; border = '#bfdbfe'; color = '#1d4ed8'; }
+            else if (tone === 'red') { bg = '#fef2f2'; border = '#fecaca'; color = '#b91c1c'; }
+            else if (tone === 'amber') { bg = '#fffbeb'; border = '#fde68a'; color = '#92400e'; }
+            return `
+                <div style="background:${bg}; border:1px solid ${border}; border-radius:8px; padding:10px 12px;">
+                    <div style="font-size:12px; color:#64748b; margin-bottom:4px;">${label}</div>
+                    <div style="font-size:15px; font-weight:bold; color:${color}; word-break:break-word;">${value === '' || value === undefined || value === null ? '-' : value}</div>
+                </div>`;
+        }
+ 
+        function srfInfoInput(id, label, type) {
+            return `
+                <div>
+                    <label for="${id}" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="${type || 'text'}" id="${id}" readonly style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                </div>`;
+        }
+ 
+        function srfStatCard(title, value, sub, color) {
+            return `
+                <div style="background:white; border:1px solid #e2e8f0; border-top:4px solid ${color}; border-radius:10px; padding:11px 13px; box-shadow:0 2px 8px rgba(0,0,0,0.04);">
+                    <div style="font-size:12px; color:#64748b; font-weight:bold; margin-bottom:5px;">${title}</div>
+                    <div style="font-size:18px; font-weight:bold; color:#0f172a;">${value}</div>
+                    <div style="font-size:12px; color:#64748b; margin-top:3px;">${sub}</div>
+                </div>`;
+        }
+ 
+        function srfRenderDaily() {
+            const box = document.getElementById('srfDailyBox');
+            if (!box) return;
+            box.innerHTML =
+                srfStatCard(`আজকের ফেরত (${srfDate(srfRunDate)})`, srfTk(srfDaily.total), `${srfDaily.count} টি হিসাব ফেরত`, '#16a34a') +
+                srfStatCard('ফেরতের নিয়ম', `মেয়াদ পূর্ণ: মুনাফা ${SRF_MATURE_PROFIT_PERCENT}%`, `মেয়াদের আগে: মুনাফা ${SRF_EARLY_PROFIT_PERCENT}% (জমা টাকা সবসময় ফেরত)`, '#1e3c72');
+        }
+ 
+        // ---------- মূল UI ----------
+        async function renderSavingsRefundUI(container) {
+            srfAccounts = [];
+            srfSelected = null;
+            srfMember = null;
+ 
+            container.innerHTML = `
+                <div style="background:#f8fafc; padding:24px; border-radius:14px; border:1px solid #cbd5e1;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:2px solid #1e3c72; padding-bottom:12px; margin-bottom:20px;">
+                        <div>
+                            <h3 style="margin:0; color:#1e3c72; font-size:22px;">লেনদেন — সঞ্চয় ফেরত</h3>
+                            <p style="margin:4px 0 0; font-size:13px; color:#64748b;">সেভিং/ডিপিএস হিসাবের জমা ও মুনাফা সদস্যকে ফেরত দিয়ে হিসাব বন্ধ করুন</p>
+                        </div>
+                        <span style="background:#e3f2fd; color:#1e3c72; padding:6px 14px; border-radius:20px; font-weight:bold; font-size:13px;">SAVINGS REFUND</span>
+                    </div>
+ 
+                    <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:18px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                        <h4 style="margin:0 0 14px; color:#1e3c72; font-size:15px;">ফেরত প্রদানকারী ইউজারের তথ্য</h4>
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:12px;">
+                            ${srfInfoInput('srfUserId', 'ইউজার আইডি:')}
+                            ${srfInfoInput('srfUserName', 'ইউজার নাম:')}
+                            ${srfInfoInput('srfUserBranch', 'ব্রাঞ্চ:')}
+                            ${srfInfoInput('srfRunDate', 'ফেরতের তারিখ (রানিং ডেট):', 'date')}
+                        </div>
+                    </div>
+ 
+                    <div id="srfDailyBox" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:12px; margin-bottom:18px;"></div>
+ 
+                    <div style="background:#eef4ff; padding:16px 18px; border-radius:12px; border:1px solid #90caf9; margin-bottom:18px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                        <input type="text" id="srfSearchInput" placeholder="সদস্যের Acc নং / NID / সেভিং-ডিপিএস নং লিখুন" style="flex:1; min-width:260px; padding:11px 14px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-size:14px;">
+                        <button type="button" id="srfSearchBtn" onclick="srfSearch()" style="padding:11px 22px; background:#1e3c72; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">সার্চ</button>
+                        <button type="button" onclick="srfClear()" style="padding:11px 18px; background:#6c757d; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">ক্লিয়ার</button>
+                    </div>
+ 
+                    <div id="srfMemberBox" style="display:none; margin-bottom:18px;"></div>
+ 
+                    <div id="srfListWrap" style="display:none; background:#ffffff; padding:16px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:20px;">
+                        <div class="table-container" style="margin-bottom:0; overflow-x:auto; width:100%; border:1px solid #cbd5e1; border-radius:8px;">
+                            <table style="width:max-content; min-width:0; border-collapse:collapse; font-size:13px; table-layout:auto;">
+                                <thead id="srfListHead"></thead>
+                                <tbody id="srfListBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+ 
+                    <div id="srfPanel"></div>
+                </div>
+            `;
+ 
+            const u = getActiveSomitiUserInfo();
+            const scope = srfScope();
+            document.getElementById('srfUserId').value = u.userId;
+            document.getElementById('srfUserName').value = u.userName;
+            document.getElementById('srfUserBranch').value = scope.isAll ? 'সকল ব্রাঞ্চ' : u.branch;
+            srfRunDate = loanTodayLocalIso();
+            document.getElementById('srfRunDate').value = srfRunDate;
+ 
+            srfRenderDaily();
+            try {
+                srfDaily = await srfLoadDaily(scope, srfRunDate);
+                srfRenderDaily();
+            } catch (e) {
+                console.error(e);
+            }
+        }
+ 
+        function srfRenderMemberBox() {
+            const box = document.getElementById('srfMemberBox');
+            if (!box) return;
+            if (!srfMember) { box.style.display = 'none'; box.innerHTML = ''; return; }
+            box.style.display = 'block';
+            box.innerHTML = `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                    <h4 style="margin:0 0 12px; color:#1e3c72; font-size:16px;">সদস্যের তথ্য</h4>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:12px;">
+                        ${srfTile('নাম', srfEsc(srfMember.name))}
+                        ${srfTile('Acc নং', srfEsc(srfMember.accNumber), 'blue')}
+                        ${srfTile('NID', srfEsc(srfMember.nid))}
+                        ${srfTile('মোবাইল', srfEsc(srfMember.mobile))}
+                        ${srfTile('ঠিকানা', srfEsc(srfMember.address))}
+                    </div>
+                </div>`;
+        }
+ 
+        function srfRenderList() {
+            const wrap = document.getElementById('srfListWrap');
+            const head = document.getElementById('srfListHead');
+            const body = document.getElementById('srfListBody');
+            if (!wrap || !head || !body) return;
+            if (srfAccounts.length === 0) { wrap.style.display = 'none'; return; }
+            wrap.style.display = 'block';
+ 
+            const th = 'padding:8px 10px; border:1px solid #cbd5e1; background:#e3f2fd; color:#1e3c72; text-align:left; white-space:nowrap;';
+            head.innerHTML = `<tr>${['সেভিং/ডিপিএস নং', 'ধরন', 'খোলার তারিখ', 'মেয়াদ শেষ', 'কিস্তি', 'মোট জমা', 'অবস্থা', 'অ্যাকশন']
+                .map(h => `<th style="${th}">${h}</th>`).join('')}</tr>`;
+ 
+            const selNo = srfSelected ? srfNo(srfSelected) : '';
+            const td = 'padding:6px 10px; border:1px solid #cbd5e1; vertical-align:top; white-space:nowrap;';
+            let html = '';
+            srfAccounts.forEach(r => {
+                const no = srfNo(r);
+                const closed = srfIsClosed(r);
+                const typeKey = r.savingsTypeKey || '';
+                const calc = srfCompute(r, srfRunDate, 0);
+                const statusHtml = closed
+                    ? `<span style="background:#e2e8f0; color:#334155; padding:3px 10px; border-radius:12px; font-size:12px; font-weight:bold;">ফেরত সম্পন্ন</span>`
+                    : (calc.matured
+                        ? `<span style="background:#dcfce7; color:#15803d; padding:3px 10px; border-radius:12px; font-size:12px; font-weight:bold;">মেয়াদ পূর্ণ</span>`
+                        : `<span style="background:#fef3c7; color:#92400e; padding:3px 10px; border-radius:12px; font-size:12px; font-weight:bold;">মেয়াদ বাকি</span>`);
+                html += `<tr style="${no === selNo ? 'background-color:#fff8db;' : ''}">
+                    <td style="${td} font-weight:bold; color:#1e3c72;">${srfEsc(no)}</td>
+                    <td style="${td}">${srfEsc(SRF_TYPE_LABELS[typeKey] || r.savingsType || '-')}</td>
+                    <td style="${td}">${srfDate(r.date)}</td>
+                    <td style="${td}">${srfDate(r.maturityDate)}</td>
+                    <td style="${td}">${srfMoney(r.installmentAmount)}</td>
+                    <td style="${td} font-weight:bold;">${srfMoney(r.paidAmount)}</td>
+                    <td style="${td}">${statusHtml}</td>
+                    <td style="${td}"><button type="button" onclick="srfSelect('${srfEsc(no)}')" style="padding:6px 14px; background:#1e3c72; color:white; border:none; border-radius:6px; cursor:pointer; font-weight:bold;">নির্বাচন</button></td>
+                </tr>`;
+            });
+            body.innerHTML = html;
+        }
+ 
+        async function srfSearch() {
+            if (isSrfBusy) return;
+            const raw = (document.getElementById('srfSearchInput').value || '').trim();
+            if (!raw) {
+                alert('অনুগ্রহ করে সদস্যের Acc নং, NID অথবা সেভিং/ডিপিএস নং লিখুন!');
+                return;
+            }
+            const token = loanBanglaDigitsToEnglish(raw).split(/[\s,;،।]+/).filter(Boolean)[0];
+            const scope = srfScope();
+            if (!scope.isAll && !scope.branch) {
+                alert('আপনার ইউজারে কোনো ব্রাঞ্চ সেট করা নেই। এডমিনকে জানান।');
+                return;
+            }
+ 
+            isSrfBusy = true;
+            const btn = document.getElementById('srfSearchBtn');
+            const orig = btn ? btn.innerText : 'সার্চ';
+            if (btn) { btn.disabled = true; btn.innerText = 'খোঁজা হচ্ছে...'; }
+            try {
+                srfRunDate = loanTodayLocalIso();
+                document.getElementById('srfRunDate').value = srfRunDate;
+ 
+                const res = await srfLookup(token);
+                const list = res.accounts.filter(r => srfInScope(r, scope));
+                srfAccounts = srfSortAccounts(list);
+                srfMember = res.member;
+                srfSelected = null;
+                document.getElementById('srfPanel').innerHTML = '';
+                srfRenderMemberBox();
+                srfRenderList();
+ 
+                if (res.accounts.length === 0) {
+                    alert('এই নম্বর দিয়ে কোনো সেভিং/ডিপিএস হিসাব পাওয়া যায়নি!');
+                    return;
+                }
+                if (list.length === 0) {
+                    alert('এই হিসাব আপনার ব্রাঞ্চের নয়!');
+                    return;
+                }
+                const open = srfAccounts.filter(r => !srfIsClosed(r));
+                if (srfAccounts.length === 1 || open.length === 1) {
+                    await srfSelect(srfNo(open.length === 1 ? open[0] : srfAccounts[0]));
+                }
+            } catch (e) {
+                console.error(e);
+                alert('সার্চ করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
+            } finally {
+                isSrfBusy = false;
+                if (btn) { btn.disabled = false; btn.innerText = orig; }
+            }
+        }
+ 
+        function srfClear() {
+            srfAccounts = [];
+            srfSelected = null;
+            srfMember = null;
+            const s = document.getElementById('srfSearchInput');
+            if (s) s.value = '';
+            const p = document.getElementById('srfPanel');
+            if (p) p.innerHTML = '';
+            srfRenderMemberBox();
+            srfRenderList();
+        }
+ 
+        async function srfSelect(no) {
+            const rec = srfAccounts.find(r => srfNo(r) === String(no).trim());
+            if (!rec) return;
+            srfSelected = rec;
+            if (!srfMember) srfMember = await srfLoadMember(String(rec.accNumber || '').trim());
+            srfRenderMemberBox();
+            srfRenderList();
+            srfRenderPanel();
+            const panel = document.getElementById('srfPanel');
+            if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+ 
+        function srfReadDeduction() {
+            const v = parseFloat(document.getElementById('srfDeduction')?.value || '0');
+            return Number.isNaN(v) || v < 0 ? 0 : srfR2(v);
+        }
+ 
+        function srfRenderPanel() {
+            const panel = document.getElementById('srfPanel');
+            if (!panel) return;
+            if (!srfSelected) { panel.innerHTML = ''; return; }
+ 
+            const rec = srfSelected;
+            const no = srfNo(rec);
+            const closed = srfIsClosed(rec);
+            const typeLabel = SRF_TYPE_LABELS[rec.savingsTypeKey || ''] || rec.savingsType || '-';
+ 
+            // হিসাবের তথ্য
+            const calc = srfCompute(rec, srfRunDate, closed ? (Number(rec.refundDeduction) || 0) : 0);
+            const maturityState = calc.matured
+                ? 'মেয়াদ পূর্ণ'
+                : `মেয়াদ বাকি (${calc.daysLeft} দিন)`;
+ 
+            let html = `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:16px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
+                    <h4 style="margin:0 0 12px; color:#1e3c72; font-size:16px;">সেভিং/ডিপিএস হিসাব ${srfEsc(no)}</h4>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">
+                        ${srfTile('সঞ্চয়ের ধরন', srfEsc(typeLabel))}
+                        ${srfTile('খোলার তারিখ', srfEsc(srfDate(rec.date)))}
+                        ${srfTile('মেয়াদ', srfEsc(rec.tenure))}
+                        ${srfTile('মেয়াদ শেষের তারিখ', srfEsc(srfDate(rec.maturityDate)), calc.matured ? 'green' : 'amber')}
+                        ${srfTile('বর্তমান অবস্থা', closed ? 'ফেরত সম্পন্ন' : maturityState, closed ? '' : (calc.matured ? 'green' : 'amber'))}
+                        ${srfTile('প্রতি কিস্তি', srfTk(calc.inst))}
+                        ${srfTile('জমা কিস্তি', `${Math.floor(calc.installmentsPaid + 1e-9)} টি / ${rec.totalInstallments || 0} টি`)}
+                        ${srfTile('মুনাফার হার', srfEsc(String(calc.rate) + '%'))}
+                    </div>
+                </div>`;
+ 
+            if (closed) {
+                html += `
+                    <div style="background:#ffffff; padding:18px; border-radius:12px; border:2px solid #16a34a; margin-bottom:16px;">
+                        <h4 style="margin:0 0 12px; color:#15803d; font-size:16px;">ফেরত সম্পন্ন</h4>
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px;">
+                            ${srfTile('ট্রানজ্যাকশন নং', srfEsc(rec.refundTxnNumber), 'blue')}
+                            ${srfTile('ফেরতের তারিখ', srfEsc(srfDate(rec.closedDate)))}
+                            ${srfTile('ফেরতের ধরন', rec.refundType === 'maturity' ? 'মেয়াদ পূর্ণ হওয়ার পর' : 'মেয়াদের আগে')}
+                            ${srfTile('জমা টাকা', srfTk(rec.refundPrincipal))}
+                            ${srfTile('মুনাফা', srfTk(rec.refundProfit))}
+                            ${srfTile('কর্তন', srfTk(rec.refundDeduction))}
+                            ${srfTile('মোট ফেরত', srfTk(rec.refundAmount), 'green')}
+                            ${srfTile('ফেরত দিয়েছেন', srfEsc(rec.refundedByUserName ? `${rec.refundedByUserName} (${rec.refundedByUserId || '-'})` : '-'))}
+                        </div>
+                        <div style="display:flex; justify-content:flex-end; margin-top:14px;">
+                            <button type="button" onclick="srfPrintReceipt()" style="padding:11px 24px; background:#7c3aed; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">রসিদ প্রিন্ট</button>
+                        </div>
+                    </div>`;
+                panel.innerHTML = html;
+                return;
+            }
+ 
+            // ফেরতের হিসাব
+            const canRefund = calc.principal > 0;
+            html += `
+                <div style="background:#ffffff; padding:18px; border-radius:12px; border:2px solid #1e3c72; margin-bottom:16px; box-shadow:0 6px 18px rgba(0,0,0,0.05);">
+                    <h4 style="margin:0 0 6px; color:#1e3c72; font-size:16px;">ফেরতের হিসাব — ${calc.matured ? 'মেয়াদ পূর্ণ' : 'মেয়াদের আগে ফেরত'}</h4>
+                    <div style="margin-bottom:14px; font-size:13px; color:#64748b;">
+                        ${calc.matured
+                            ? `মেয়াদ পূর্ণ হওয়ায় অর্জিত মুনাফার ${SRF_MATURE_PROFIT_PERCENT}% প্রযোজ্য।`
+                            : `মেয়াদ শেষ হতে ${calc.daysLeft} দিন বাকি। মেয়াদের আগে ফেরত নেওয়ায় অর্জিত মুনাফার ${SRF_EARLY_PROFIT_PERCENT}% প্রযোজ্য, জমা টাকা সম্পূর্ণ ফেরত যাবে।`}
+                    </div>
+                    ${canRefund ? '' : `<div style="margin-bottom:14px; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#991b1b; font-weight:bold;">এই হিসাবে কোনো টাকা জমা নেই, তাই ফেরত দেওয়ার কিছু নেই।</div>`}
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:14px; align-items:end;">
+                        ${srfTile('মোট জমা (মূল টাকা)', srfTk(calc.principal), 'blue')}
+                        ${srfTile('অর্জিত মুনাফা', srfTk(calc.accrued))}
+                        ${srfTile(`প্রদেয় মুনাফা (${calc.percent}%)`, srfTk(calc.profitPaid), 'green')}
+                        <div>
+                            <label for="srfDeduction" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">কর্তন / চার্জ (যদি থাকে):</label>
+                            <input type="number" id="srfDeduction" min="0" step="any" ${canRefund ? '' : 'disabled'} oninput="srfOnDeductionInput()" placeholder="0" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                        </div>
+                        <div>
+                            <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মোট ফেরতযোগ্য:</label>
+                            <input type="text" id="srfTotalView" readonly value="${srfMoney(calc.total)}" style="width:100%; padding:10px 12px; border:2px solid #16a34a; border-radius:8px; box-sizing:border-box; background:#dcfce7; color:#15803d; font-weight:bold; font-size:17px;">
+                        </div>
+                    </div>
+                    <div id="srfHint" style="margin-top:10px; font-size:13px; color:#64748b; min-height:18px;"></div>
+                    <div style="display:flex; justify-content:flex-end; gap:12px; flex-wrap:wrap; margin-top:12px;">
+                        <button type="button" onclick="srfClear()" style="padding:11px 20px; background:#6c757d; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">ক্লিয়ার</button>
+                        ${canRefund ? `<button type="button" id="srfRefundBtn" onclick="srfRefund()" style="padding:11px 30px; background:#28a745; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold; font-size:16px;">ফেরত দিন</button>` : ''}
+                    </div>
+                </div>`;
+            panel.innerHTML = html;
+        }
+ 
+        function srfOnDeductionInput() {
+            if (!srfSelected || srfIsClosed(srfSelected)) return;
+            const ded = srfReadDeduction();
+            const calc = srfCompute(srfSelected, srfRunDate, ded);
+            const totalEl = document.getElementById('srfTotalView');
+            const hintEl = document.getElementById('srfHint');
+            if (totalEl) totalEl.value = srfMoney(calc.total);
+            if (hintEl) {
+                if (ded > calc.gross + 0.004) {
+                    hintEl.style.color = '#b91c1c';
+                    hintEl.innerText = `কর্তন সর্বোচ্চ ${srfTk(calc.gross)} হতে পারে।`;
+                } else if (ded > 0) {
+                    hintEl.style.color = '#92400e';
+                    hintEl.innerText = `${srfTk(calc.gross)} থেকে কর্তন ${srfTk(ded)} বাদ গিয়ে ${srfTk(calc.total)} ফেরত যাবে।`;
+                } else {
+                    hintEl.innerText = '';
+                }
+            }
+        }
+ 
+        async function srfRefund() {
+            if (isSrfBusy) return;
+            if (!srfSelected || srfIsClosed(srfSelected)) return;
+            const rec = srfSelected;
+ 
+            if (loanTodayLocalIso() !== srfRunDate) {
+                alert('তারিখ বদলে গেছে। আবার সার্চ করে নতুন তারিখের হিসাবে ফেরত দিন।');
+                return;
+            }
+ 
+            const ded = srfReadDeduction();
+            const calc = srfCompute(rec, srfRunDate, ded);
+            if (calc.principal <= 0) { alert('এই হিসাবে কোনো টাকা জমা নেই।'); return; }
+            if (ded > calc.gross + 0.004) { alert(`কর্তন সর্বোচ্চ ${srfTk(calc.gross)} হতে পারে।`); return; }
+ 
+            const no = srfNo(rec);
+            const name = (srfMember && srfMember.name) || rec.memberName || '-';
+            const ok = confirm(
+                `সঞ্চয় ফেরত দেবেন? (এরপর হিসাব বন্ধ হয়ে যাবে)\n\n` +
+                `সদস্য: ${name}\n` +
+                `হিসাব নং: ${no}\n` +
+                `${calc.matured ? 'মেয়াদ পূর্ণ' : 'মেয়াদের আগে ফেরত'}\n` +
+                `জমা: ${srfTk(calc.principal)}\n` +
+                `মুনাফা: ${srfTk(calc.profitPaid)}\n` +
+                `কর্তন: ${srfTk(calc.deduction)}\n` +
+                `মোট ফেরত: ${srfTk(calc.total)}`
+            );
+            if (!ok) return;
+ 
+            isSrfBusy = true;
+            const btn = document.getElementById('srfRefundBtn');
+            if (btn) { btn.disabled = true; btn.innerText = 'অপেক্ষা করুন...'; }
+            try {
+                const scope = srfScope();
+                const res = await srfRefundTx(no, srfR2(rec.paidAmount), srfVersion(rec), ded, scope, srfRunDate);
+                Object.assign(rec, res.accUpdate);
+                srfDaily = { count: res.daily.count, total: res.daily.total, seq: res.daily.seq };
+                srfRenderDaily();
+                srfRenderList();
+                srfRenderPanel();
+                alert(
+                    `ফেরত সফলভাবে সম্পন্ন হয়েছে!\n` +
+                    `ট্রানজ্যাকশন নং: ${res.txnNumber}\n` +
+                    `মোট ফেরত: ${srfTk(res.calc.total)}\n` +
+                    `(জমা ${srfTk(res.calc.principal)} + মুনাফা ${srfTk(res.calc.profitPaid)} - কর্তন ${srfTk(res.calc.deduction)})`
+                );
+            } catch (e) {
+                console.error(e);
+                alert(srfErrorMessage(e));
+            } finally {
+                isSrfBusy = false;
+                const b2 = document.getElementById('srfRefundBtn');
+                if (b2) { b2.disabled = false; b2.innerText = 'ফেরত দিন'; }
+            }
+        }
+ 
+        // ---------- রসিদ প্রিন্ট ----------
+        function srfPrintReceipt() {
+            const rec = srfSelected;
+            if (!rec || !srfIsClosed(rec)) return;
+            const scope = srfScope();
+            const name = (srfMember && srfMember.name) || rec.memberName || '-';
+            const now = new Date();
+            const row = (a, b) => `<tr><td style="padding:6px 10px; border:1px solid #94a3b8; background:#f1f5f9; white-space:nowrap;">${a}</td><td style="padding:6px 10px; border:1px solid #94a3b8; font-weight:bold;">${b}</td></tr>`;
+            const html = `<!DOCTYPE html>
+<html lang="bn"><head><meta charset="UTF-8"><title>সঞ্চয় ফেরত রসিদ</title>
+<style>
+    @page { size: A5 portrait; margin: 10mm; }
+    body { font-family: 'SolaimanLipi', Arial, sans-serif; color: #1e293b; margin: 0; padding: 10px; }
+    h2 { text-align: center; color: #1e3c72; margin: 0 0 4px; }
+    .sub { text-align: center; font-size: 12px; margin-bottom: 10px; color: #475569; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    .sign { display: flex; justify-content: space-between; margin-top: 50px; font-size: 12px; }
+    .sign div { border-top: 1px solid #475569; padding-top: 4px; min-width: 120px; text-align: center; }
+</style></head>
+<body>
+    <h2>সঞ্চয় ফেরত রসিদ</h2>
+    <div class="sub">ট্রানজ্যাকশন নং: <b>${srfEsc(rec.refundTxnNumber)}</b> &nbsp;|&nbsp; তারিখ: ${srfEsc(srfDate(rec.closedDate))}</div>
+    <table>
+        ${row('সদস্যের নাম', srfEsc(name))}
+        ${row('সদস্য Acc নং', srfEsc(rec.accNumber))}
+        ${row('সেভিং/ডিপিএস নং', srfEsc(srfNo(rec)))}
+        ${row('সঞ্চয়ের ধরন', srfEsc(SRF_TYPE_LABELS[rec.savingsTypeKey || ''] || rec.savingsType))}
+        ${row('খোলার তারিখ', srfEsc(srfDate(rec.date)))}
+        ${row('মেয়াদ শেষের তারিখ', srfEsc(srfDate(rec.maturityDate)))}
+        ${row('ফেরতের ধরন', rec.refundType === 'maturity' ? 'মেয়াদ পূর্ণ হওয়ার পর' : 'মেয়াদের আগে')}
+        ${row('জমা টাকা', srfTk(rec.refundPrincipal))}
+        ${row('মুনাফা', srfTk(rec.refundProfit))}
+        ${row('কর্তন', srfTk(rec.refundDeduction))}
+        ${row('মোট ফেরত', srfTk(rec.refundAmount))}
+        ${row('ফেরত প্রদানকারী', srfEsc(`${rec.refundedByUserName || '-'} (${rec.refundedByUserId || '-'})`))}
+        ${row('প্রিন্টকারী', srfEsc(`${scope.userName || '-'} (${scope.userId || '-'})`))}
+        ${row('প্রিন্টের সময়', srfEsc(now.toLocaleString('en-GB')))}
+    </table>
+    <div class="sign"><div>গ্রহীতার স্বাক্ষর</div><div>প্রদানকারীর স্বাক্ষর</div></div>
+<script>window.onload = function () { setTimeout(function () { window.print(); }, 300); };<\/script>
+</body></html>`;
+            const win = window.open('', '_blank', 'width=700,height=800');
+            if (!win) {
+                alert('প্রিন্ট উইন্ডো খুলতে পারেনি। ব্রাউজারে পপ-আপ চালু করুন।');
+                return;
+            }
+            win.document.open();
+            win.document.write(html);
+            win.document.close();
+        }
 
-// বিদ্যমান অ্যাকাউন্টের নির্ধারিত মুনাফাকে সময় ও জমার অনুপাতে দেখানো হয়;
-// এটি পরামর্শমূলক হিসাব—চূড়ান্ত মুনাফা আলাদা ইনপুটে কর্মকর্তা নির্ধারণ করবেন।
-function srReturnMath(rec, runDate) {
-    const principal=Math.max(0,Number(rec.paidAmount)||0);
-    const maturity=rec.maturityDate||'';
-    const start=rec.profitBaseStartDate || rec.date || '';
-    const basePrincipal=Math.max(0,Number(rec.profitBasePrincipal)||principal);
-    const baseProfit=Math.max(0,Number(rec.profitBaseProfit)||Number(rec.profitAmount)||0);
-    const termDays=Math.max(1,srDay(maturity)-srDay(start));
-    const elapsed=Math.max(0,Math.min(termDays,srDay(runDate)-srDay(start)));
-    const matured=!!maturity && runDate>=maturity;
-    const timeRatio=matured?1:Math.min(1,elapsed/termDays);
-    const principalRatio=basePrincipal>0?Math.min(1,principal/basePrincipal):0;
-    const profit=Math.round(baseProfit*principalRatio*timeRatio*100)/100;
-    return {principal,profit,matured};
-}
-async function srLoad() {
-    const scope=srScope(); srRunDate=srToday();
-    const members=await refreshSomitiMembersCache(false); srMembers=new Map();
-    (members||[]).forEach(m=>{
-        const acc=String(m.accNumber||m.id||'').trim();
-        if(acc && (scope.allBranch || String(m.userId||'').trim()===scope.userId)) srMembers.set(acc,m);
-    });
-    const snap=await window.getDocs(window.collection(window.db,'savings')); srRecords=[];
-    snap.forEach(d=>{
-        const r=d.data()||{}, member=srMembers.get(String(r.accNumber||'').trim());
-        if(!member || (r.status||'Active')==='Closed') return;
-        if(!scope.allBranch && String(r.branch||'').trim()!==scope.branch) return;
-        srRecords.push(Object.assign({id:d.id},r));
-    });
-}
-async function renderSavingsReturnUI(container) {
-    srRecords=[]; srSelected=null; srRunDate=srToday();
-    const u=srScope();
-    container.innerHTML=`
-      <div style="background:#f8fafc;padding:24px;border:1px solid #cbd5e1;border-radius:14px;">
-        <div style="border-bottom:2px solid #1e3c72;padding-bottom:12px;margin-bottom:18px;">
-          <h3 style="margin:0;color:#1e3c72;">লেনদেন — সঞ্চয় ফেরত</h3>
-          <p style="margin:5px 0;color:#64748b;font-size:13px;">নিজ ব্রাঞ্চের Active সেভিংস/DPS হিসাব খুঁজুন ও মূলধন/মুনাফা ফেরত দিন</p>
-        </div>
-        <div style="background:white;padding:15px;border:1px solid #cbd5e1;border-radius:9px;margin-bottom:15px;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;">
-          <label>ইউজার আইডি<input id="srUserId" readonly value="${srEsc(u.userId)}" style="display:block;width:100%;padding:8px;box-sizing:border-box;"></label>
-          <label>ইউজার নাম<input id="srUserName" readonly value="${srEsc(u.userName)}" style="display:block;width:100%;padding:8px;box-sizing:border-box;"></label>
-          <label>ব্রাঞ্চ<input id="srBranch" readonly value="${srEsc(u.branch)}" style="display:block;width:100%;padding:8px;box-sizing:border-box;"></label>
-          <label>রানিং ডেট<input id="srRunDate" type="date" readonly value="${srRunDate}" style="display:block;width:100%;padding:8px;box-sizing:border-box;"></label>
-        </div>
-        <div style="background:#eef4ff;padding:15px;border:1px solid #90caf9;border-radius:9px;margin-bottom:15px;display:flex;gap:9px;flex-wrap:wrap;">
-          <input id="srSearchInput" placeholder="সদস্য Acc নং / NID / সেভিং-DPS নং" style="flex:1;min-width:230px;padding:11px;border:1px solid #cbd5e1;border-radius:7px;">
-          <button onclick="srSearch()" style="padding:10px 20px;background:#1e3c72;color:white;border:0;border-radius:7px;">সার্চ</button>
-          <button onclick="srRefresh()" style="padding:10px 18px;background:#0284c7;color:white;border:0;border-radius:7px;">রিফ্রেশ</button>
-          <button onclick="srClear()" style="padding:10px 18px;background:#64748b;color:white;border:0;border-radius:7px;">ক্লিয়ার</button>
-        </div>
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
-          <label for="srTypeFilter" style="font-weight:bold;color:#1e3c72;">সঞ্চয়ের ধরন:</label>
-          <select id="srTypeFilter" onchange="srApplyTypeFilter()" style="padding:9px;border:1px solid #cbd5e1;border-radius:7px;"><option value="">সকল ধরন</option></select>
-          <span id="srCount" style="color:#64748b;font-size:13px;">রিফ্রেশ বা সার্চ করুন</span>
-        </div>
-        <div id="srResults" style="overflow-x:auto;background:white;border-radius:9px;margin-bottom:15px;"></div>
-        <div id="srDetails"></div>
-      </div>`;
-}
-function srUpdateTypeOptions() {
-    const el=document.getElementById('srTypeFilter'); if(!el) return;
-    const old=el.value, types=[...new Set(srRecords.map(r=>String(r.savingsType||'').trim()).filter(Boolean))].sort();
-    el.innerHTML='<option value="">সকল ধরন</option>'+types.map(t=>'<option value="'+srEsc(t)+'">'+srEsc(t)+'</option>').join('');
-    if(types.includes(old)) el.value=old;
-}
-function srApplyTypeFilter() {
-    const t=document.getElementById('srTypeFilter')?.value||'';
-    const q=(document.getElementById('srSearchInput')?.value||'').trim();
-    let rows=srRecords.filter(r=>!t || String(r.savingsType||'')===t);
-    if(q) rows=srFilterRows(rows,q);
-    srRenderResults(rows);
-}
-function srFilterRows(records,raw) {
-    const key=loanBanglaDigitsToEnglish(raw).toLowerCase();
-    return records.filter(r=>{
-        const m=srMembers.get(String(r.accNumber||'').trim())||{}, mm=m.member||{};
-        return [r.accNumber,r.savingsAccNumber,r.id,mm.nid,m.nid,r.nid]
-          .some(v=>loanBanglaDigitsToEnglish(String(v||'')).toLowerCase()===key);
-    });
-}
-async function srSearch() {
-    const raw=(document.getElementById('srSearchInput')?.value||'').trim();
-    if(!raw){alert('Acc নম্বর, NID অথবা সেভিং/DPS নম্বর লিখুন।');return;}
-    try {
-        await srLoad();
-        srUpdateTypeOptions();
-        const type=document.getElementById('srTypeFilter')?.value||'';
-        const rows=srFilterRows(srRecords,raw).filter(r=>!type||String(r.savingsType||'')===type);
-        srRenderResults(rows);
-    } catch(e){console.error(e);alert('সঞ্চয় হিসাব খুঁজে পাওয়া যায়নি: '+(e.message||e));}
-}
-function srRenderResults(rows) {
-    const box=document.getElementById('srResults'); if(!box)return;
-    const count=document.getElementById('srCount'); if(count)count.innerText='দেখানো হচ্ছে: '+rows.length;
-    if(!rows.length){box.innerHTML='<p style="padding:16px;text-align:center;color:#64748b;">কোনো Active সঞ্চয় হিসাব পাওয়া যায়নি।</p>';return;}
-    box.innerHTML=`<table style="width:100%;border-collapse:collapse;white-space:nowrap;">
-      <thead><tr style="background:#e3f2fd;color:#1e3c72;"><th>সদস্য / Acc</th><th>NID</th><th>সেভিং/DPS নং</th><th>ধরন</th><th>বর্তমান মূলধন</th><th>মেয়াদ</th><th>মেয়াদ শেষ</th><th>নির্বাচন</th></tr></thead>
-      <tbody>${rows.map(r=>{
-        const m=srMembers.get(String(r.accNumber||'').trim())||{},mm=m.member||{};
-        return `<tr style="border-bottom:1px solid #e2e8f0;text-align:center;">
-          <td>${srEsc(mm.name||m.name||r.memberName||'-')}<br>${srEsc(r.accNumber||'')}</td>
-          <td>${srEsc(mm.nid||m.nid||r.nid||'-')}</td><td>${srEsc(r.savingsAccNumber||r.id)}</td>
-          <td>${srEsc(r.savingsType||'-')}</td><td>${srMoney(r.paidAmount)} টাকা</td>
-          <td>${srEsc(r.tenure||'-')}</td><td>${srDate(r.maturityDate)}</td>
-          <td><button onclick="srSelect('${srEsc(r.id)}')" style="padding:7px 13px;background:#1e3c72;color:white;border:0;border-radius:6px;">নির্বাচন</button></td>
-        </tr>`;
-      }).join('')}</tbody></table>`;
-}
-function srSelect(id){srSelected=srRecords.find(x=>String(x.id)===String(id))||null;srRenderDetails();}
-function srRenderDetails(){
-    const box=document.getElementById('srDetails');if(!box||!srSelected)return;
-    const r=srSelected,m=srMembers.get(String(r.accNumber||'').trim())||{},mm=m.member||{},c=srReturnMath(r,srRunDate),dps=srIsDps(r);
-    box.innerHTML=`<div style="background:white;padding:18px;border:2px solid #1e3c72;border-radius:10px;">
-      <h4 style="margin:0 0 12px;color:#1e3c72;">ফেরতের হিসাব</h4>
-      <p><b>সদস্য:</b> ${srEsc(mm.name||m.name||r.memberName||'-')} | <b>Acc:</b> ${srEsc(r.accNumber||'-')} | <b>NID:</b> ${srEsc(mm.nid||m.nid||r.nid||'-')}</p>
-      <p><b>হিসাব নং:</b> ${srEsc(r.savingsAccNumber||r.id)} | <b>ধরন:</b> ${srEsc(r.savingsType||'-')} | <b>ব্রাঞ্চ:</b> ${srEsc(r.branch||'-')}</p>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px;">
-        <div style="background:#f1f5f9;padding:12px;border-radius:8px;">বর্তমান মূলধন<br><b>${srMoney(c.principal)} টাকা</b></div>
-        <div style="background:#f1f5f9;padding:12px;border-radius:8px;">আনুমানিক চলতি মুনাফা<br><b>${srMoney(c.profit)} টাকা</b></div>
-        <div style="background:#f1f5f9;padding:12px;border-radius:8px;">মেয়াদ / শেষ তারিখ<br><b>${srEsc(r.tenure||'-')} / ${srDate(r.maturityDate)}</b></div>
-      </div>
-      <p style="font-size:12px;color:#b45309;">মুনাফার অঙ্কটি বিদ্যমান নির্ধারিত মুনাফা থেকে সময়ানুপাতিক প্রাথমিক হিসাব। চূড়ান্ত প্রদেয় মুনাফা নিচে আলাদাভাবে লিখুন।</p>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;">
-        <label>মূলধন ফেরত (টাকা)<input id="srPrincipalInput" type="number" min="0" max="${c.principal}" step="0.01" value="${dps?c.principal:0}" ${dps?'readonly':''} style="display:block;width:100%;padding:10px;box-sizing:border-box;"></label>
-        <label>মুনাফা প্রদান (টাকা)<input id="srProfitInput" type="number" min="0" step="0.01" value="${c.profit.toFixed(2)}" style="display:block;width:100%;padding:10px;box-sizing:border-box;"></label>
-      </div>
-      <p id="srBalancePreview" style="font-weight:bold;color:#1e3c72;margin:12px 0;">ফেরতের পর মূলধন: ${srMoney(c.principal)} টাকা</p>
-      <button id="srReturnBtn" onclick="srSaveReturn()" style="padding:12px 22px;background:#dc2626;color:white;border:0;border-radius:7px;font-weight:bold;">ফেরত সেভ করুন</button>
-    </div>`;
-    const pi=document.getElementById('srPrincipalInput');
-    if(pi)pi.addEventListener('input',()=>{const left=Math.max(0,c.principal-(Number(pi.value)||0));const p=document.getElementById('srBalancePreview');if(p)p.innerText='ফেরতের পর মূলধন: '+srMoney(left)+' টাকা';});
-}
-async function srSaveTx(accId,loadedPaid,loadedProfit,scope,runDate,principalAmount,profitAmount){
-    return await window.runTransaction(window.db,async tx=>{
-        const ref=window.doc(window.db,'savings',accId),snap=await tx.get(ref);
-        if(!snap.exists())throw new Error('SR_MISSING');
-        const acc=snap.data()||{};
-        if((acc.status||'Active')==='Closed')throw new Error('SR_CLOSED');
-        const current=Number(acc.paidAmount)||0;
-        if(Math.abs(current-loadedPaid)>0.004||Math.abs((Number(acc.profitAmount)||0)-loadedProfit)>0.004)throw new Error('SR_CONFLICT');
-        if(!scope.allBranch&&String(acc.branch||'').trim()!==scope.branch)throw new Error('SR_BRANCH');
-        const member=srMembers.get(String(acc.accNumber||'').trim());
-        if(!member||(!scope.allBranch&&String(member.userId||'').trim()!==scope.userId))throw new Error('SR_OWNER');
-        const dps=srIsDps(acc);
-        if(principalAmount<0||principalAmount>current+0.004)throw new Error('SR_AMOUNT');
-        if(dps&&principalAmount>0&&Math.abs(principalAmount-current)>0.004)throw new Error('SR_DPS_FULL');
-        if(principalAmount<=0&&profitAmount<=0)throw new Error('SR_ZERO');
-        const remaining=Math.max(0,Math.round((current-principalAmount)*100)/100);
-        const closed=remaining<=0.004;
-        const userKey=String(scope.userId||'U').replace(/[^A-Za-z0-9]/g,'')||'U',ymd=runDate.replace(/-/g,'');
-        const dailyRef=window.doc(window.db,'savings_return_daily',userKey+'_'+ymd);
-        const dailySnap=await tx.get(dailyRef),daily=dailySnap.exists()?dailySnap.data()||{}:{};
-        let seq=(parseInt(daily.seq,10)||0)+1,txnNumber='',txnRef=null,free=false;
-        for(let i=0;i<20;i++){
-            txnNumber='SRET-'+ymd+'-'+userKey+'-'+String(seq).padStart(4,'0');
-            txnRef=window.doc(window.db,'savings_return_transactions',txnNumber);
-            const old=await tx.get(txnRef);if(!old.exists()){free=true;break;}seq++;
-        }
-        if(!free)throw new Error('SR_TXN');
-        const now=new Date().toISOString(),total=Math.round((principalAmount+profitAmount)*100)/100;
-        tx.set(txnRef,{
-            txnNumber,date:runDate,type:'SAVINGS_RETURN',returnType:principalAmount>0?'মূলধন ও মুনাফা': 'শুধু মুনাফা',
-            accountNumber:String(acc.savingsAccNumber||accId),memberAcc:acc.accNumber||'',
-            nid:acc.nid||member.nid||(member.member&&member.member.nid)||'',memberName:acc.memberName||(member.member&&member.member.name)||member.name||'',
-            savingsType:acc.savingsType||'',branch:acc.branch||'',principalAmount,profitAmount,totalAmount:total,
-            principalBefore:current,principalAfter:remaining,maturityDate:acc.maturityDate||'',statusAfter:closed?'Closed':'Active',
-            returnedByUserId:scope.userId,returnedByUserName:scope.userName,returnedByBranch:scope.branch,createdAt:now
-        });
-        const update={
-            paidAmount:remaining,
-            returnedPrincipal:Math.round(((Number(acc.returnedPrincipal)||0)+principalAmount)*100)/100,
-            returnedProfit:Math.round(((Number(acc.returnedProfit)||0)+profitAmount)*100)/100,
-            lastReturnDate:runDate,lastReturnTxnNumber:txnNumber,
-            status:closed?'Closed':'Active',updatedAt:now,
-            returnedByUserId:scope.userId,returnedByUserName:scope.userName
-        };
-        if(principalAmount>0&&!closed){
-            update.profitBaseStartDate=runDate;
-            update.profitBasePrincipal=remaining;
-            update.profitBaseProfit=Math.round(((Number(acc.profitBaseProfit)||Number(acc.profitAmount)||0)*(remaining/Math.max(current,0.01)))*100)/100;
-        }
-        if(closed){update.closedAt=now;update.closedDate=runDate;update.returnTxnNumber=txnNumber;}
-        tx.update(ref,update);
-        tx.set(dailyRef,{userId:scope.userId,userKey,date:runDate,seq,count:(Number(daily.count)||0)+1,
-            principalTotal:Math.round(((Number(daily.principalTotal)||0)+principalAmount)*100)/100,
-            profitTotal:Math.round(((Number(daily.profitTotal)||0)+profitAmount)*100)/100,
-            totalAmount:Math.round(((Number(daily.totalAmount)||0)+total)*100)/100,updatedAt:now});
-        return {txnNumber,remaining,closed,total};
-    });
-}
-async function srSaveReturn(){
-    if(srBusy||!srSelected)return;
-    if(srToday()!==srRunDate){alert('তারিখ পরিবর্তিত হয়েছে। রিফ্রেশ করে আবার চেষ্টা করুন।');return;}
-    const r=srSelected,scope=srScope(),principal=Number(document.getElementById('srPrincipalInput')?.value)||0,profit=Number(document.getElementById('srProfitInput')?.value)||0;
-    const available=Number(r.paidAmount)||0;
-    if(principal<0||principal>available+0.004||profit<0){alert('ফেরতের পরিমাণ সঠিক নয়।');return;}
-    if(srIsDps(r)&&principal>0&&Math.abs(principal-available)>0.004){alert('DPS-এর মূলধন আংশিক ফেরত দেওয়া যাবে না; সম্পূর্ণ অবশিষ্ট মূলধন দিন।');return;}
-    if(principal<=0&&profit<=0){alert('মূলধন অথবা মুনাফার পরিমাণ লিখুন।');return;}
-    if(!confirm('মূলধন ফেরত: '+srMoney(principal)+' টাকা\nমুনাফা প্রদান: '+srMoney(profit)+' টাকা\nমোট: '+srMoney(principal+profit)+' টাকা\n\nলেনদেনটি সেভ করবেন?'))return;
-    srBusy=true;const btn=document.getElementById('srReturnBtn');if(btn){btn.disabled=true;btn.innerText='সেভ হচ্ছে...';}
-    try{
-        const res=await srSaveTx(r.id,Number(r.paidAmount)||0,Number(r.profitAmount)||0,scope,srRunDate,Math.round(principal*100)/100,Math.round(profit*100)/100);
-        alert('ফেরত সফলভাবে সেভ হয়েছে।\nট্রানজেকশন নং: '+res.txnNumber+'\nঅবশিষ্ট মূলধন: '+srMoney(res.remaining)+' টাকা'+(res.closed?'\nহিসাব Closed হয়েছে।':''));
-        srSelected=null;document.getElementById('srDetails').innerHTML='';await srRefresh();
-    }catch(e){
-        console.error(e);const messages={SR_MISSING:'হিসাবটি পাওয়া যায়নি।',SR_CLOSED:'এই হিসাব ইতিমধ্যে Closed।',SR_CONFLICT:'অন্য ইউজার হিসাবটি পরিবর্তন করেছেন; রিফ্রেশ করে আবার চেষ্টা করুন।',SR_BRANCH:'শুধু নিজের ব্রাঞ্চের হিসাব ফেরত দেওয়া যাবে।',SR_OWNER:'হিসাবটি আপনার অধীনে নেই।',SR_AMOUNT:'মূলধনের পরিমাণ বর্তমান ব্যালেন্সের বেশি।',SR_DPS_FULL:'DPS-এর মূলধন সম্পূর্ণ ফেরত দিতে হবে।',SR_ZERO:'ফেরতের পরিমাণ শূন্য।',SR_TXN:'ট্রানজেকশন নম্বর তৈরি করা যায়নি।'};
-        alert(messages[e.message]||('সঞ্চয় ফেরত সেভ করতে সমস্যা: '+(e.message||e)));
-    }finally{srBusy=false;const b=document.getElementById('srReturnBtn');if(b){b.disabled=false;b.innerText='ফেরত সেভ করুন';}}
-}
-async function srRefresh(){
-    if(srBusy)return;
-    try{
-        await srLoad();srSelected=null;srUpdateTypeOptions();
-        const d=document.getElementById('srRunDate');if(d)d.value=srRunDate;
-        const i=document.getElementById('srSearchInput');if(i)i.value='';
-        const detail=document.getElementById('srDetails');if(detail)detail.innerHTML='';
-        srRenderResults(srRecords);
-    }catch(e){console.error(e);alert('সঞ্চয় হিসাব লোড করা যায়নি: '+(e.message||e));}
-}
-function srClear(){
-    srSelected=null;const i=document.getElementById('srSearchInput');if(i)i.value='';
-    const d=document.getElementById('srDetails');if(d)d.innerHTML='';
-    const b=document.getElementById('srResults');if(b)b.innerHTML='';
-    const c=document.getElementById('srCount');if(c)c.innerText='রিফ্রেশ বা সার্চ করুন';
-}
         // =========================================================================
         // HR-permission (Settings-2)
         // =========================================================================
