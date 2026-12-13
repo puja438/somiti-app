@@ -630,6 +630,8 @@
                 await renderSavingsRefundUI(formArea);
              } else if (moduleKey === 'Trans-3') {
                 await renderCollectionSheetUI(formArea);
+             } else if (moduleKey === 'Trans-4') {
+                await renderDueListUI(formArea);
             } else if (moduleKey === 'Settings-6') {
                 renderHRCareerUI(formArea);
             } else {
@@ -13041,6 +13043,668 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             `;
 
             await csRefresh();
+        } 
+        // =========================================================================
+        // লেনদেন: বকেয়া লিস্ট (Trans-4) — ব্রাঞ্চভিত্তিক সকল ইউজারের বকেয়া ও কালেকশন
+        // নির্ভরতা: Loan-1 (loanTodayLocalIso, loanBanglaDigitsToEnglish, loanFormatMoney,
+        //           loanFormatDateDisplay, loanAddMonthsToIso)
+        // ডাটা: members, savings, loan_accounts, collection_transactions
+        // =========================================================================
+        let dueRowsCache = [];
+        let dueSelectedIds = new Set();
+        let dueRunDate = '';
+        let dueBranchFilter = '';
+        let dueKindFilter = 'all';
+        let dueSearchText = '';
+        let isDueBusy = false;
+
+        const DUE_ALL_BRANCH_RE = /^\s*(সব|সকল)\s*ব্রাঞ্চ\s*$|^\s*all\s*branch(es)?\s*$/i;
+        const DUE_TYPE_LABELS = {
+            daily: 'দৈনিক',
+            weekly: 'সাপ্তাহিক',
+            monthly: 'মাসিক',
+            monthly_interest: 'মাসিক ইন্টারেস্ট'
+        };
+
+        function dueEsc(v) {
+            return String(v === undefined || v === null ? '' : v)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
+        function dueR2(n) {
+            return Math.round((Number(n) || 0) * 100) / 100;
+        }
+
+        function dueMoney(n) {
+            return (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        }
+
+        function dueTk(n) {
+            return dueMoney(n) + ' টাকা';
+        }
+
+        function dueDayNum(iso) {
+            const p = String(iso || '').split('-').map(Number);
+            if (p.length !== 3 || p.some(n => Number.isNaN(n))) return NaN;
+            return Date.UTC(p[0], p[1] - 1, p[2]) / 86400000;
+        }
+
+        function dueScope() {
+            const u = getActiveSomitiUserInfo();
+            const branch = String(u.branch || '').trim();
+            return {
+                isAll: u.userId === 'admin' || DUE_ALL_BRANCH_RE.test(branch),
+                userId: String(u.userId || '').trim(),
+                userName: u.userName || '',
+                branch: branch
+            };
+        }
+
+        function dueTypeKeyOf(kind, rec) {
+            if (kind === 'loan') {
+                if (rec.isInterestOnly || rec.loanTypeKey === 'monthly_interest') return 'monthly_interest';
+                return rec.loanTypeKey || 'daily';
+            }
+            if (rec.savingsTypeKey) return rec.savingsTypeKey;
+            const map = { 'দৈনিক': 'daily', 'সাপ্তাহিক': 'weekly', 'মাসিক': 'monthly' };
+            return map[rec.savingsType] || 'daily';
+        }
+
+        function dueStepDays(typeKey) {
+            if (typeKey === 'daily') return 1;
+            if (typeKey === 'weekly') return 7;
+            return 30;
+        }
+
+        function dueAdvanceDate(startIso, stepCount, typeKey) {
+            if (!startIso || stepCount <= 0) return startIso || '';
+            if (typeKey === 'monthly' || typeKey === 'monthly_interest') {
+                if (typeof loanAddMonthsToIso === 'function') {
+                    return loanAddMonthsToIso(startIso, stepCount);
+                }
+            }
+            const base = dueDayNum(startIso);
+            if (Number.isNaN(base)) return startIso;
+            const dt = new Date((base + stepCount * dueStepDays(typeKey)) * 86400000);
+            const y = dt.getUTCFullYear();
+            const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+            const d = String(dt.getUTCDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
+
+        // হিসাবের বকেয়া কিস্তি ও বকেয়া টাকা নির্ণয়
+        function dueCalcAccount(kind, rec, todayIso) {
+            const typeKey = dueTypeKeyOf(kind, rec);
+            const inst = dueR2(rec.installmentAmount);
+            if (inst <= 0) return null;
+
+            const paidAmt = dueR2(rec.paidAmount);
+            const paidInst = Math.max(0, Math.floor(paidAmt / inst + 1e-9));
+
+            const startIso = kind === 'loan'
+                ? (rec.disbursementDate || rec.date || '')
+                : (rec.date || rec.createdAt?.slice(0, 10) || '');
+
+            if (!startIso) return null;
+
+            const startDay = dueDayNum(startIso);
+            const todayDay = dueDayNum(todayIso);
+            if (Number.isNaN(startDay) || Number.isNaN(todayDay) || todayDay < startDay) return null;
+
+            let expectedInst = 0;
+            if (typeKey === 'daily') {
+                expectedInst = Math.floor(todayDay - startDay) + 1;
+            } else if (typeKey === 'weekly') {
+                expectedInst = Math.floor((todayDay - startDay) / 7) + 1;
+            } else {
+                // মাসিক / মাসিক ইন্টারেস্ট
+                let monthsDiff = (Number(todayIso.slice(0, 4)) - Number(startIso.slice(0, 4))) * 12 +
+                    (Number(todayIso.slice(5, 7)) - Number(startIso.slice(5, 7)));
+                if (Number(todayIso.slice(8, 10)) >= Number(startIso.slice(8, 10))) {
+                    monthsDiff += 1;
+                }
+                expectedInst = Math.max(0, monthsDiff);
+            }
+
+            if (kind === 'loan' && !rec.isInterestOnly && typeKey !== 'monthly_interest') {
+                const totalInst = Number(rec.totalInstallments) || 0;
+                if (totalInst > 0) expectedInst = Math.min(expectedInst, totalInst);
+            }
+
+            const dueInst = Math.max(0, expectedInst - paidInst);
+            if (dueInst <= 0) return null;
+
+            let dueAmount = dueR2(dueInst * inst);
+
+            // ঋণের ক্ষেত্রে অবশিষ্ট মূল/মোট পাওনার বেশি বকেয়া হবে না
+            if (kind === 'loan') {
+                if (rec.isInterestOnly || typeKey === 'monthly_interest') {
+                    // মাসিক ইন্টারেস্টে ইন্টারেস্ট কিস্তি বকেয়া থাকে
+                } else {
+                    const cap = Number(rec.totalPayable) || ((Number(rec.totalInstallments) || 0) * inst);
+                    if (cap > 0) {
+                        const remPayable = dueR2(Math.max(0, cap - paidAmt));
+                        dueAmount = Math.min(dueAmount, remPayable);
+                    }
+                }
+            }
+
+            if (dueAmount <= 0) return null;
+
+            const accNo = kind === 'loan'
+                ? String(rec.loanAccountNumber || rec.id || '').trim()
+                : String(rec.savingsAccNumber || rec.id || '').trim();
+
+            const nextDueDate = dueAdvanceDate(startIso, paidInst, typeKey);
+
+            return {
+                uid: `${kind}_${accNo}`,
+                kind,
+                accNo,
+                typeKey,
+                typeLabel: `${kind === 'loan' ? 'ঋণ' : 'সঞ্চয়'} (${DUE_TYPE_LABELS[typeKey] || typeKey})`,
+                installmentAmount: inst,
+                dueInst,
+                dueAmount,
+                nextDueDate
+            };
+        }
+
+        async function dueLoadData() {
+            const scope = dueScope();
+            dueRunDate = loanTodayLocalIso();
+
+            const [allMembers, savSnap, lonSnap] = await Promise.all([
+                refreshSomitiMembersCache(false),
+                window.getDocs(window.collection(window.db, "savings")),
+                window.getDocs(window.collection(window.db, "loan_accounts"))
+            ]);
+
+            const memberMap = new Map();
+            (allMembers || []).forEach(m => {
+                const acc = String(m.accNumber || m.id || '').trim();
+                if (!acc) return;
+                const branch = String(m.branch || '').trim();
+                if (!scope.isAll && (!scope.branch || branch !== scope.branch)) return;
+                const mem = m.member || {};
+                memberMap.set(acc, {
+                    accNumber: acc,
+                    name: mem.name || m.name || '-',
+                    mobile: mem.mobile || m.mobile || '-',
+                    branch: branch,
+                    ownerUserId: String(m.userId || '').trim() || '-',
+                    ownerUserName: String(m.userName || m.collectorName || '').trim() || ''
+                });
+            });
+
+            // ইউজারের নাম মেম্বার ডাটায় না থাকলে ইউজার লিস্ট/কালেকশন থেকে নেওয়ার চেষ্টা
+            const userNameMap = new Map();
+            try {
+                if (typeof somitiUsersCache !== 'undefined' && Array.isArray(somitiUsersCache)) {
+                    somitiUsersCache.forEach(u => {
+                        const uid = String(u.userId || u.id || '').trim();
+                        if (uid) userNameMap.set(uid, u.userName || u.name || uid);
+                    });
+                }
+            } catch (_) {}
+
+            memberMap.forEach(m => {
+                if (!m.ownerUserName) {
+                    m.ownerUserName = userNameMap.get(m.ownerUserId) || m.ownerUserId;
+                }
+            });
+
+            const rows = [];
+
+            lonSnap.forEach(d => {
+                const rec = Object.assign({ id: d.id }, d.data() || {});
+                if ((rec.status || 'Active') === 'Closed') return;
+                const mAcc = String(rec.accNumber || '').trim();
+                const mem = memberMap.get(mAcc);
+                if (!mem) return;
+                const calc = dueCalcAccount('loan', rec, dueRunDate);
+                if (calc) {
+                    rows.push({
+                        uid: calc.uid,
+                        kind: 'loan',
+                        accNo: calc.accNo,
+                        memberAcc: mem.accNumber,
+                        memberName: mem.name,
+                        mobile: mem.mobile,
+                        branch: mem.branch || rec.branch || '',
+                        ownerUserId: mem.ownerUserId,
+                        ownerUserName: mem.ownerUserName,
+                        typeKey: calc.typeKey,
+                        typeLabel: calc.typeLabel,
+                        installmentAmount: calc.installmentAmount,
+                        dueInst: calc.dueInst,
+                        dueAmount: calc.dueAmount,
+                        nextDueDate: calc.nextDueDate
+                    });
+                }
+            });
+
+            savSnap.forEach(d => {
+                const rec = Object.assign({ id: d.id }, d.data() || {});
+                if ((rec.status || 'Active') === 'Closed') return;
+                const mAcc = String(rec.accNumber || '').trim();
+                const mem = memberMap.get(mAcc);
+                if (!mem) return;
+                const calc = dueCalcAccount('savings', rec, dueRunDate);
+                if (calc) {
+                    rows.push({
+                        uid: calc.uid,
+                        kind: 'savings',
+                        accNo: calc.accNo,
+                        memberAcc: mem.accNumber,
+                        memberName: mem.name,
+                        mobile: mem.mobile,
+                        branch: mem.branch || rec.branch || '',
+                        ownerUserId: mem.ownerUserId,
+                        ownerUserName: mem.ownerUserName,
+                        typeKey: calc.typeKey,
+                        typeLabel: calc.typeLabel,
+                        installmentAmount: calc.installmentAmount,
+                        dueInst: calc.dueInst,
+                        dueAmount: calc.dueAmount,
+                        nextDueDate: calc.nextDueDate
+                    });
+                }
+            });
+
+            rows.sort((a, b) => {
+                const uCmp = a.ownerUserId.localeCompare(b.ownerUserId, 'en', { numeric: true });
+                if (uCmp !== 0) return uCmp;
+                return a.memberAcc.localeCompare(b.memberAcc, 'en', { numeric: true });
+            });
+
+            dueRowsCache = rows;
+        }
+
+        function dueGetFilteredRows() {
+            const q = loanBanglaDigitsToEnglish(String(dueSearchText || '').trim().toLowerCase());
+            return dueRowsCache.filter(r => {
+                if (dueBranchFilter && String(r.branch || '').trim() !== dueBranchFilter) return false;
+                if (dueKindFilter !== 'all' && r.kind !== dueKindFilter) return false;
+                if (q) {
+                    const hay = `${r.memberAcc} ${r.memberName} ${r.mobile} ${r.accNo} ${r.ownerUserId} ${r.ownerUserName} ${r.typeLabel}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
+                }
+                return true;
+            });
+        }
+
+        function dueRenderSummaryAndTable() {
+            const filtered = dueGetFilteredRows();
+
+            let totalDue = 0;
+            let loanDue = 0;
+            let savDue = 0;
+            let selectedTotal = 0;
+
+            filtered.forEach(r => {
+                totalDue = dueR2(totalDue + r.dueAmount);
+                if (r.kind === 'loan') loanDue = dueR2(loanDue + r.dueAmount);
+                else savDue = dueR2(savDue + r.dueAmount);
+                if (dueSelectedIds.has(r.uid)) selectedTotal = dueR2(selectedTotal + r.dueAmount);
+            });
+
+            const sumBox = document.getElementById('dueSummaryBox');
+            if (sumBox) {
+                sumBox.innerHTML = `
+                    <div style="background:#fff1f2; border:2px solid #e11d48; border-radius:12px; padding:14px 16px;">
+                        <div style="font-size:12px; font-weight:bold; color:#9f1239;">টোটাল মোট বকেয়া</div>
+                        <div style="font-size:22px; font-weight:bold; color:#be123c; margin-top:4px;">${dueTk(totalDue)}</div>
+                        <div style="font-size:12px; color:#881337; margin-top:2px;">মোট বকেয়া হিসাব: ${filtered.length} টি</div>
+                    </div>
+                    <div style="background:#ffffff; border:1px solid #cbd5e1; border-top:4px solid #b91c1c; border-radius:12px; padding:14px 16px;">
+                        <div style="font-size:12px; font-weight:bold; color:#64748b;">ঋণ বকেয়া</div>
+                        <div style="font-size:18px; font-weight:bold; color:#b91c1c; margin-top:4px;">${dueTk(loanDue)}</div>
+                    </div>
+                    <div style="background:#ffffff; border:1px solid #cbd5e1; border-top:4px solid #15803d; border-radius:12px; padding:14px 16px;">
+                        <div style="font-size:12px; font-weight:bold; color:#64748b;">সঞ্চয় বকেয়া</div>
+                        <div style="font-size:18px; font-weight:bold; color:#15803d; margin-top:4px;">${dueTk(savDue)}</div>
+                    </div>
+                    <div style="background:#eff6ff; border:1px solid #93c5fd; border-top:4px solid #1d4ed8; border-radius:12px; padding:14px 16px;">
+                        <div style="font-size:12px; font-weight:bold; color:#1e40af;">নির্বাচিত বকেয়া কালেকশন</div>
+                        <div style="font-size:18px; font-weight:bold; color:#1d4ed8; margin-top:4px;">${dueTk(selectedTotal)}</div>
+                        <div style="font-size:12px; color:#1e3a8a; margin-top:2px;">নির্বাচিত: ${dueSelectedIds.size} টি</div>
+                    </div>`;
+            }
+
+            const wrap = document.getElementById('dueTableWrap');
+            if (!wrap) return;
+
+            if (filtered.length === 0) {
+                wrap.innerHTML = `<div style="padding:24px; text-align:center; color:#64748b; font-weight:bold;">কোনো বকেয়া হিসাব পাওয়া যায়নি।</div>`;
+                return;
+            }
+
+            const allChecked = filtered.length > 0 && filtered.every(r => dueSelectedIds.has(r.uid));
+            const th = 'border:1px solid #94a3b8; background:#e3f2fd; color:#1e3c72; padding:7px 6px; text-align:center; white-space:nowrap; font-size:12.5px;';
+            const td = 'border:1px solid #cbd5e1; padding:6px 7px; vertical-align:middle; font-size:12.5px;';
+
+            let html = `
+                <div style="overflow-x:auto; width:100%; border:1px solid #cbd5e1; border-radius:8px;">
+                    <table style="width:100%; border-collapse:collapse;">
+                        <thead>
+                            <tr>
+                                <th style="${th}"><input type="checkbox" ${allChecked ? 'checked' : ''} onchange="dueToggleAll(this.checked)"></th>
+                                <th style="${th}">ক্র নং</th>
+                                <th style="${th}">Acc নং</th>
+                                <th style="${th}">সদস্যের নাম</th>
+                                <th style="${th}">মোবাইল নাম্বার</th>
+                                <th style="${th}">দায়িত্বপ্রাপ্ত ইউজার (ID ও নাম)</th>
+                                <th style="${th}">হিসাব নং ও ধরন</th>
+                                <th style="${th}">কিস্তি</th>
+                                <th style="${th}">বকেয়া কিস্তি</th>
+                                <th style="${th}">বকেয়া টাকা</th>
+                            </tr>
+                        </thead>
+                        <tbody>`;
+
+            filtered.forEach((r, i) => {
+                const checked = dueSelectedIds.has(r.uid);
+                html += `<tr style="${checked ? 'background:#fef9c3;' : ''}">
+                    <td style="${td} text-align:center;"><input type="checkbox" ${checked ? 'checked' : ''} onchange="dueToggleRow('${dueEsc(r.uid)}', this.checked)"></td>
+                    <td style="${td} text-align:center;">${i + 1}</td>
+                    <td style="${td} text-align:center; font-weight:bold; color:#1e3c72;">${dueEsc(r.memberAcc)}</td>
+                    <td style="${td} font-weight:bold; white-space:nowrap;">${dueEsc(r.memberName)}</td>
+                    <td style="${td} text-align:center; white-space:nowrap;">${dueEsc(r.mobile)}</td>
+                    <td style="${td} white-space:nowrap;"><b>${dueEsc(r.ownerUserId)}</b> — ${dueEsc(r.ownerUserName)}</td>
+                    <td style="${td} white-space:nowrap;"><span style="font-weight:bold; color:${r.kind === 'loan' ? '#b91c1c' : '#15803d'};">${dueEsc(r.typeLabel)}</span><br><span style="font-size:11px; color:#475569;">${dueEsc(r.accNo)}</span></td>
+                    <td style="${td} text-align:right;">${dueMoney(r.installmentAmount)}</td>
+                    <td style="${td} text-align:center; font-weight:bold;">${r.dueInst} টি</td>
+                    <td style="${td} text-align:right; font-weight:bold; color:#be123c;">${dueMoney(r.dueAmount)}</td>
+                </tr>`;
+            });
+
+            html += `</tbody></table></div>`;
+            wrap.innerHTML = html;
+        }
+
+        function dueToggleRow(uid, checked) {
+            if (checked) dueSelectedIds.add(uid);
+            else dueSelectedIds.delete(uid);
+            dueRenderSummaryAndTable();
+        }
+
+        function dueToggleAll(checked) {
+            const filtered = dueGetFilteredRows();
+            if (checked) filtered.forEach(r => dueSelectedIds.add(r.uid));
+            else filtered.forEach(r => dueSelectedIds.delete(r.uid));
+            dueRenderSummaryAndTable();
+        }
+
+        function dueOnFilterChange() {
+            dueBranchFilter = document.getElementById('dueBranchSelect')?.value || '';
+            dueKindFilter = document.getElementById('dueKindSelect')?.value || 'all';
+            dueSearchText = document.getElementById('dueSearchInput')?.value || '';
+            dueRenderSummaryAndTable();
+        }
+
+        // নির্বাচিত বকেয়াগুলোর কালেকশন জমা দেওয়া
+        async function dueCollectSelected() {
+            if (isDueBusy) return;
+            const targets = dueRowsCache.filter(r => dueSelectedIds.has(r.uid));
+            if (targets.length === 0) {
+                alert('আগে লিস্ট থেকে অন্তত একটি বকেয়া হিসাব নির্বাচন করুন!');
+                return;
+            }
+
+            const totalAmt = dueR2(targets.reduce((s, r) => s + r.dueAmount, 0));
+            const ok = confirm(
+                `নির্বাচিত ${targets.length} টি বকেয়া হিসাবের কালেকশন জমা দেবেন?\n\n` +
+                `তারিখ: ${dueRunDate}\n` +
+                `মোট কালেকশন: ${dueTk(totalAmt)}`
+            );
+            if (!ok) return;
+
+            isDueBusy = true;
+            const btn = document.getElementById('dueCollectBtn');
+            const orig = btn ? btn.innerText : 'নির্বাচিত কালেকশন জমা দিন';
+            if (btn) { btn.disabled = true; btn.innerText = 'জমা হচ্ছে...'; }
+
+            try {
+                const collector = getActiveSomitiUserInfo();
+                const nowIso = new Date().toISOString();
+
+                for (const item of targets) {
+                    const colName = item.kind === 'loan' ? 'loan_accounts' : 'savings';
+                    await window.runTransaction(window.db, async (tx) => {
+                        const accRef = window.doc(window.db, colName, item.accNo);
+                        const snap = await tx.get(accRef);
+                        if (!snap.exists()) return;
+                        const data = snap.data() || {};
+                        const prevPaid = dueR2(data.paidAmount);
+                        const addAmt = item.dueAmount;
+                        const newPaid = dueR2(prevPaid + addAmt);
+                        const inst = Number(data.installmentAmount) || item.installmentAmount || 1;
+                        const newPaidInst = Math.floor(newPaid / inst + 1e-9);
+
+                        const upd = {
+                            paidAmount: newPaid,
+                            paidInstallments: newPaidInst,
+                            lastCollectionDate: dueRunDate,
+                            updatedAt: nowIso
+                        };
+
+                        if (item.kind === 'loan' && !data.isInterestOnly && data.loanTypeKey !== 'monthly_interest') {
+                            const cap = Number(data.totalPayable) || ((Number(data.totalInstallments) || 0) * inst);
+                            if (cap > 0 && newPaid >= cap - 0.004) {
+                                upd.status = 'Closed';
+                                upd.closedDate = dueRunDate;
+                            }
+                        }
+                        tx.update(accRef, upd);
+
+                        const txnId = `DUE-${dueRunDate.replace(/-/g, '')}-${item.kind.toUpperCase()}-${item.accNo}-${Date.now().toString().slice(-4)}`;
+                        const txnRef = window.doc(window.db, "collection_transactions", txnId);
+                        tx.set(txnRef, {
+                            txnId,
+                            kind: item.kind,
+                            accountNumber: item.accNo,
+                            accountTypeKey: item.typeKey,
+                            memberAcc: item.memberAcc,
+                            memberName: item.memberName,
+                            branch: item.branch || collector.branch || '',
+                            date: dueRunDate,
+                            installmentAmount: item.installmentAmount,
+                            installmentsPaidCount: item.dueInst,
+                            extraAmount: 0,
+                            totalAmount: addAmt,
+                            collectedByUserId: collector.userId || '',
+                            collectedByUserName: collector.userName || '',
+                            source: 'Trans-4_DueList',
+                            createdAt: nowIso
+                        });
+                    });
+                    dueSelectedIds.delete(item.uid);
+                }
+
+                alert(`নির্বাচিত ${targets.length} টি বকেয়ার মোট ${dueTk(totalAmt)} কালেকশন সফলভাবে জমা হয়েছে!`);
+                await dueRefresh();
+            } catch (e) {
+                console.error(e);
+                alert('কালেকশন জমা দিতে সমস্যা হয়েছে!\n' + ((e && e.message) || ''));
+            } finally {
+                isDueBusy = false;
+                if (btn) { btn.disabled = false; btn.innerText = orig; }
+            }
+        }
+
+        // ---------- বকেয়া লিস্ট প্রিন্ট ----------
+        function duePrintList() {
+            const filtered = dueGetFilteredRows();
+            if (filtered.length === 0) {
+                alert('প্রিন্ট করার মতো কোনো বকেয়া নেই!');
+                return;
+            }
+            const printer = getActiveSomitiUserInfo();
+            const scope = dueScope();
+            const totalDue = dueR2(filtered.reduce((s, r) => s + r.dueAmount, 0));
+            const nowStr = new Date().toLocaleString('en-GB');
+
+            let rowsHtml = '';
+            filtered.forEach((r, idx) => {
+                rowsHtml += `<tr>
+                    <td style="text-align:center;">${idx + 1}</td>
+                    <td style="text-align:center; font-weight:bold;">${dueEsc(r.memberAcc)}</td>
+                    <td style="font-weight:bold;">${dueEsc(r.memberName)}</td>
+                    <td style="text-align:center;">${dueEsc(r.mobile)}</td>
+                    <td><b>${dueEsc(r.ownerUserId)}</b> (${dueEsc(r.ownerUserName)})</td>
+                    <td>${dueEsc(r.typeLabel)} — ${dueEsc(r.accNo)}</td>
+                    <td style="text-align:right;">${dueMoney(r.installmentAmount)}</td>
+                    <td style="text-align:center;">${r.dueInst}</td>
+                    <td style="text-align:right; font-weight:bold;">${dueMoney(r.dueAmount)}</td>
+                </tr>`;
+            });
+
+            const html = `<!DOCTYPE html>
+<html lang="bn"><head><meta charset="UTF-8"><title>বকেয়া লিস্ট</title>
+<style>
+    @page { size: legal landscape; margin: 8mm; }
+    body { font-family: 'SolaimanLipi', Arial, sans-serif; color: #0f172a; margin: 0; padding: 0; }
+    .hdr { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #1e3c72; padding-bottom: 6px; margin-bottom: 10px; }
+    h2 { margin: 0; color: #1e3c72; font-size: 18px; }
+    .meta { font-size: 11.5px; line-height: 1.45; }
+    .tot { font-size: 13px; font-weight: bold; color: #be123c; margin-bottom: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    th, td { border: 1px solid #334155; padding: 5px 6px; vertical-align: middle; }
+    th { background: #e2e8f0 !important; text-align: center; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .sign { display: flex; justify-content: space-between; margin-top: 32px; font-size: 11.5px; }
+    .sign div { border-top: 1px solid #334155; padding-top: 4px; min-width: 150px; text-align: center; }
+</style></head>
+<body>
+    <div class="hdr">
+        <div>
+            <h2>বকেয়া লিস্ট (সকল ঋণ ও সঞ্চয়)</h2>
+            <div class="meta">তারিখ: <b>${dueEsc(dueRunDate)}</b> &nbsp;|&nbsp; ব্রাঞ্চ: <b>${dueEsc(dueBranchFilter || (scope.isAll ? 'সকল ব্রাঞ্চ' : scope.branch))}</b></div>
+        </div>
+        <div class="meta" style="text-align:right;">
+            প্রিন্টকারী ইউজার: <b>${dueEsc(printer.userName || '-')} (${dueEsc(printer.userId || '-')})</b><br>
+            প্রিন্টের সময়: <b>${dueEsc(nowStr)}</b>
+        </div>
+    </div>
+    <div class="tot">টোটাল মোট বকেয়া: ${dueTk(totalDue)} &nbsp; (মোট হিসাব: ${filtered.length} টি)</div>
+    <table>
+        <thead>
+            <tr>
+                <th>ক্র নং</th>
+                <th>Acc নং</th>
+                <th>সদস্যের নাম</th>
+                <th>মোবাইল নাম্বার</th>
+                <th>ইউজার (ID ও নাম)</th>
+                <th>হিসাবের ধরন ও নং</th>
+                <th>কিস্তি</th>
+                <th>বকেয়া কিস্তি</th>
+                <th>বকেয়া টাকা</th>
+            </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+    </table>
+    <div class="sign">
+        <div>প্রস্তুতকারীর স্বাক্ষর</div>
+        <div>হিসাবরক্ষকের স্বাক্ষর</div>
+        <div>শাখা ব্যবস্থাপকের স্বাক্ষর</div>
+    </div>
+<script>window.onload = function () { setTimeout(function () { window.print(); }, 300); };<\/script>
+</body></html>`;
+
+            const win = window.open('', '_blank', 'width=1150,height=780');
+            if (!win) {
+                alert('প্রিন্ট উইন্ডো খুলতে পারেনি। ব্রাউজারে পপ-আপ চালু করুন।');
+                return;
+            }
+            win.document.open();
+            win.document.write(html);
+            win.document.close();
+        }
+
+        async function dueRefresh() {
+            if (isDueBusy) return;
+            isDueBusy = true;
+            const btn = document.getElementById('dueRefreshBtn');
+            const orig = btn ? btn.innerText : 'রিফ্রেশ';
+            if (btn) { btn.disabled = true; btn.innerText = 'লোড হচ্ছে...'; }
+            try {
+                await dueLoadData();
+
+                const scope = dueScope();
+                const branchSel = document.getElementById('dueBranchSelect');
+                if (branchSel) {
+                    const branches = Array.from(new Set(dueRowsCache.map(r => r.branch).filter(Boolean))).sort();
+                    branchSel.innerHTML = `<option value="">${scope.isAll ? 'সকল ব্রাঞ্চ' : (scope.branch || 'ব্রাঞ্চ')}</option>` +
+                        branches.map(b => `<option value="${dueEsc(b)}" ${b === dueBranchFilter ? 'selected' : ''}>${dueEsc(b)}</option>`).join('');
+                }
+
+                dueRenderSummaryAndTable();
+            } catch (e) {
+                console.error(e);
+                alert('বকেয়া লিস্ট লোড করতে সমস্যা হয়েছে!\n' + ((e && e.message) || ''));
+            } finally {
+                isDueBusy = false;
+                if (btn) { btn.disabled = false; btn.innerText = orig; }
+            }
+        }
+
+        // ---------- মূল UI ----------
+        async function renderDueListUI(container) {
+            dueSelectedIds.clear();
+            dueBranchFilter = '';
+            dueKindFilter = 'all';
+            dueSearchText = '';
+
+            const u = getActiveSomitiUserInfo();
+            const scope = dueScope();
+
+            container.innerHTML = `
+                <div style="background:#f8fafc; padding:24px; border-radius:14px; border:1px solid #cbd5e1;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:2px solid #1e3c72; padding-bottom:12px; margin-bottom:18px;">
+                        <div>
+                            <h3 style="margin:0; color:#1e3c72; font-size:22px;">লেনদেন — বকেয়া লিস্ট</h3>
+                            <p style="margin:4px 0 0; font-size:13px; color:#64748b;">ব্রাঞ্চের সকল ইউজারের ঋণ ও সঞ্চয়ের বকেয়া একসাথে দেখুন, নির্বাচন করে কালেকশন জমা দিন ও প্রিন্ট করুন</p>
+                        </div>
+                        <span style="background:#ffe4e6; color:#be123c; padding:6px 14px; border-radius:20px; font-weight:bold; font-size:13px;">DUE LIST</span>
+                    </div>
+
+                    <div id="dueSummaryBox" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; margin-bottom:18px;"></div>
+
+                    <div style="background:#eef4ff; padding:16px 18px; border-radius:12px; border:1px solid #90caf9; margin-bottom:18px;">
+                        <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:end;">
+                            <div style="flex:1; min-width:220px;">
+                                <label for="dueSearchInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সার্চ (Acc নং / নাম / মোবাইল / ইউজার ID বা নাম):</label>
+                                <input type="text" id="dueSearchInput" oninput="dueOnFilterChange()" placeholder="নাম, Acc, মোবাইল বা ইউজার লিখুন..." style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; box-sizing:border-box;">
+                            </div>
+                            <div>
+                                <label for="dueKindSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ধরন:</label>
+                                <select id="dueKindSelect" onchange="dueOnFilterChange()" style="padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">
+                                    <option value="all">সকল (ঋণ ও সঞ্চয়)</option>
+                                    <option value="loan">শুধু ঋণ বকেয়া</option>
+                                    <option value="savings">শুধু সঞ্চয় বকেয়া</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="dueBranchSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ব্রাঞ্চ:</label>
+                                <select id="dueBranchSelect" onchange="dueOnFilterChange()" ${scope.isAll ? '' : 'disabled'} style="padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">
+                                    <option value="">${dueEsc(scope.isAll ? 'সকল ব্রাঞ্চ' : (scope.branch || 'ব্রাঞ্চ'))}</option>
+                                </select>
+                            </div>
+                            <button type="button" id="dueRefreshBtn" onclick="dueRefresh()" style="padding:10px 18px; background:#1e3c72; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">রিফ্রেশ</button>
+                            <button type="button" id="dueCollectBtn" onclick="dueCollectSelected()" style="padding:10px 20px; background:#16a34a; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">নির্বাচিত কালেকশন জমা দিন</button>
+                            <button type="button" onclick="duePrintList()" style="padding:10px 20px; background:#7c3aed; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">লিস্ট প্রিন্ট</button>
+                        </div>
+                        <div style="margin-top:10px; font-size:12.5px; color:#1e3c72;">
+                            লগইন ইউজার: <b>${dueEsc(u.userName || '-')} (${dueEsc(u.userId || '-')})</b> &nbsp;|&nbsp; ব্রাঞ্চ: <b>${dueEsc(scope.isAll ? 'সকল ব্রাঞ্চ' : (scope.branch || '-'))}</b>
+                        </div>
+                    </div>
+
+                    <div id="dueTableWrap" style="background:#ffffff; padding:14px; border-radius:12px; border:1px solid #cbd5e1;"></div>
+                </div>
+            `;
+
+            await dueRefresh();
         }
         // =========================================================================
         // HR-permission (Settings-2)
