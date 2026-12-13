@@ -12250,8 +12250,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             win.document.write(html);
             win.document.close();
         }
-        // =========================================================================
-        // লেনদেন: কালেকশন শিট (Trans-3) — মাসিক রেজিস্টার (Legal Landscape)
+       // =========================================================================
+        // লেনদেন: কালেকশন শিট (Trans-3) — দৈনিক / সাপ্তাহিক / মাসিক শিট (Legal Landscape)
         // নির্ভরতা: Loan-1 (loanTodayLocalIso, loanBanglaDigitsToEnglish, loanFormatMoney,
         //           loanFormatDateDisplay, loanAddMonthsToIso)
         // ডাটা: members, savings, loan_accounts, collection_transactions, savings_refunds
@@ -12265,16 +12265,10 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         let isCsBusy = false;
 
         const CS_ALL_BRANCH_RE = /^\s*(সব|সকল)\s*ব্রাঞ্চ\s*$|^\s*all\s*branch(es)?\s*$/i;
-        const CS_TYPE_LABELS = {
-            daily: 'দৈনিক',
-            weekly: 'সাপ্তাহিক',
-            monthly: 'মাসিক',
-            monthly_interest: 'মাসিক ইন্টারেস্ট'
-        };
-        const CS_SHORT_SAV_LABELS = {
-            daily: 'দৈ: সঞ্চয়',
-            weekly: 'সা: সঞ্চয়',
-            monthly: 'মা: সঞ্চয়'
+        const CS_SHEET_LABELS = {
+            daily: 'দৈনিক কালেকশন শিট',
+            weekly: 'সাপ্তাহিক কালেকশন শিট',
+            monthly: 'মাসিক সঞ্চয় শিট'
         };
         const CS_WEEKDAYS_BN = ['রবিবার', 'সোমবার', 'মঙ্গলবার', 'বুধবার', 'বৃহস্পতিবার', 'শুক্রবার', 'শনিবার'];
 
@@ -12304,11 +12298,15 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             };
         }
 
-        function csTypeKeyOf(kind, rec) {
-            if (kind === 'loan') return rec.loanTypeKey || '';
+        function csSavTypeKey(rec) {
             if (rec.savingsTypeKey) return rec.savingsTypeKey;
             const map = { 'দৈনিক': 'daily', 'সাপ্তাহিক': 'weekly', 'মাসিক': 'monthly' };
             return map[rec.savingsType] || '';
+        }
+
+        function csLoanTypeKey(rec) {
+            if (rec.isInterestOnly || rec.loanTypeKey === 'monthly_interest') return 'monthly_interest';
+            return rec.loanTypeKey || 'daily';
         }
 
         function csDaysInMonth(ym) {
@@ -12326,7 +12324,13 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             };
         }
 
-        // নির্বাচিত ধরন ও মাস অনুযায়ী কলাম হেডার তৈরি
+        // মাস শেষ হয়েছে কি না (মাসের শেষ দিনের পর বা পরের মাসে গেলে স্থিতি হিসাব হবে)
+        function csIsMonthClosed(ym) {
+            const todayIso = loanTodayLocalIso();
+            const bounds = csMonthBounds(ym);
+            return todayIso > bounds.end;
+        }
+
         function csBuildDateColumns(ym, sheetType, weekdayFilter) {
             const { days } = csMonthBounds(ym);
             const cols = [];
@@ -12373,12 +12377,11 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 return cols;
             }
 
-            // মাসিক এবং মাসিক ইন্টারেস্ট: মাসের ১টি নির্ধারিত কলাম
+            // মাসিক সঞ্চয়: মাসের ১টি নির্ধারিত ঘর
             cols.push({
                 key: 'MONTHLY_1',
-                label: sheetType === 'monthly_interest' ? 'মাসিক ইন্টারেস্ট আদায়' : 'মাসিক আদায়',
-                sub: `মাস: ${ym}`,
-                isSingleMonth: true
+                label: 'মাসিক সঞ্চয়',
+                sub: `মাস: ${ym}`
             });
             return cols;
         }
@@ -12472,7 +12475,6 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             csMonthRefunds = refs.filter(r => map.has(String(r.memberAcc || '').trim()));
         }
 
-        // ট্রানজ্যাকশনগুলো তারিখের ঘরে ম্যাপ করার সহায়ক ফাংশন
         function csFillCells(txns, dateCols, sheetType, weekdayFilter) {
             const cells = {};
             dateCols.forEach(c => { cells[c.key] = 0; });
@@ -12499,21 +12501,38 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             return { cells, total };
         }
 
-        // সদস্যভিত্তিক গ্রুপ (একটি সদস্যের অধীনে চলমান ঋণ ও সঞ্চয় সাব-রো আকারে)
+        // সদস্যভিত্তিক গ্রুপ:
+        // - দৈনিক: ঋণ + দৈনিক সঞ্চয় (একই শিটে)
+        // - সাপ্তাহিক: সাপ্তাহিক সঞ্চয় ও সাপ্তাহিক ঋণ (সব বার বা নির্দিষ্ট বার)
+        // - মাসিক: মাসিক সঞ্চয় (এবং প্রযোজ্য মাসিক ঋণ)
         function csBuildMemberGroups() {
             const sheetType = document.getElementById('csSheetType')?.value || 'daily';
             const weekdayFilter = document.getElementById('csWeekdaySelect')?.value ?? '';
             const ym = csMonthStr || loanTodayLocalIso().slice(0, 7);
             const dateCols = csBuildDateColumns(ym, sheetType, weekdayFilter);
+            const monthClosed = csIsMonthClosed(ym);
 
             const groups = [];
             csMembers.forEach((mem, acc) => {
-                const mSav = csSavings.filter(r => String(r.accNumber || '').trim() === acc && csTypeKeyOf('savings', r) === sheetType);
-                const mLon = csLoans.filter(r => String(r.accNumber || '').trim() === acc && csTypeKeyOf('loan', r) === sheetType);
+                const mSavAll = csSavings.filter(r => String(r.accNumber || '').trim() === acc);
+                const mLonAll = csLoans.filter(r => String(r.accNumber || '').trim() === acc);
+
+                let mSav = [];
+                let mLon = [];
+
+                if (sheetType === 'daily') {
+                    mSav = mSavAll.filter(r => csSavTypeKey(r) === 'daily');
+                    mLon = mLonAll.filter(r => csLoanTypeKey(r) === 'daily');
+                } else if (sheetType === 'weekly') {
+                    mSav = mSavAll.filter(r => csSavTypeKey(r) === 'weekly');
+                    mLon = mLonAll.filter(r => csLoanTypeKey(r) === 'weekly');
+                } else {
+                    // মাসিক সঞ্চয়
+                    mSav = mSavAll.filter(r => csSavTypeKey(r) === 'monthly');
+                }
 
                 if (mSav.length === 0 && mLon.length === 0) return;
 
-                // সাপ্তাহিক শিটে নির্দিষ্ট বার বাছাই করলে ওই বারের সদস্যদের ফিল্টার
                 if (sheetType === 'weekly' && weekdayFilter !== '') {
                     const targetWd = Number(weekdayFilter);
                     const matchesDay = [...mSav, ...mLon].some(rec => {
@@ -12526,14 +12545,14 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 
                 const subRows = [];
 
-                // ১) চলমান ঋণ (একটি NID-তে একটিই চলমান ঋণ থাকে)
+                // ১) চলমান ঋণ (একটি অ্যাকাউন্ট/NID-তে পরিশোধ না হওয়া পর্যন্ত একটিই ঋণ)
                 mLon.forEach(l => {
                     const loanNo = String(l.loanAccountNumber || l.id || '').trim();
                     const isIntOnly = !!(l.isInterestOnly || l.loanTypeKey === 'monthly_interest');
                     const cap = isIntOnly
                         ? (Number(l.loanAmount) || 0)
                         : (Number(l.totalPayable) || ((Number(l.totalInstallments) || 0) * (Number(l.installmentAmount) || 0)));
-                    const currentBalance = isIntOnly
+                    const openBal = isIntOnly
                         ? (Number(l.loanAmount) || 0)
                         : csR2(Math.max(0, cap - (Number(l.paidAmount) || 0)));
 
@@ -12543,26 +12562,26 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                     );
                     const { cells, total } = csFillCells(txns, dateCols, sheetType, weekdayFilter);
 
-                    const baseIso = l.disbursementDate || '';
-                    const dueHint = ((sheetType === 'monthly' || sheetType === 'monthly_interest') && baseIso.length >= 10)
-                        ? ` (${baseIso.slice(8, 10)} তাং)`
-                        : '';
+                    // মাসের মাঝে স্থিতির ফলাফল বের হবে না; মাস শেষ হওয়ার পর স্থিতি নেমে যাবে
+                    const finalBal = monthClosed
+                        ? (isIntOnly ? openBal : csR2(Math.max(0, openBal - total)))
+                        : null;
 
                     subRows.push({
                         kind: 'loan',
-                        label: (isIntOnly ? 'মা: ইন্টারেস্ট ঋণ' : 'ঋণ পাওনা') + dueHint,
-                        openingBalance: currentBalance,
+                        label: 'ঋণ',
+                        openingBalance: openBal,
                         cells,
                         monthCollected: total,
                         monthRefund: 0,
-                        closingBalance: currentBalance
+                        closingBalance: finalBal
                     });
                 });
 
-                // ২) সঞ্চয় হিসাবসমূহ (দৈনিক / সাপ্তাহিক / মাসিক)
+                // ২) সঞ্চয় হিসাব
                 mSav.forEach(s => {
                     const savNo = String(s.savingsAccNumber || s.id || '').trim();
-                    const currentBalance = csR2(Number(s.paidAmount) || 0);
+                    const openBal = csR2(Number(s.paidAmount) || 0);
 
                     const txns = csMonthTxns.filter(t =>
                         t.kind === 'savings' &&
@@ -12576,19 +12595,19 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                             .reduce((sum, r) => sum + (Number(r.totalRefund) || 0), 0)
                     );
 
-                    const baseIso = s.date || '';
-                    const dueHint = (sheetType === 'monthly' && baseIso.length >= 10)
-                        ? ` (${baseIso.slice(8, 10)} তাং)`
-                        : '';
+                    const savLabel = sheetType === 'daily' ? 'দৈনিক সঞ্চয়' : (sheetType === 'weekly' ? 'সাপ্তাহিক সঞ্চয়' : 'মাসিক সঞ্চয়');
+                    const finalBal = monthClosed
+                        ? csR2(Math.max(0, openBal + total - refundAmt))
+                        : null;
 
                     subRows.push({
                         kind: 'savings',
-                        label: (CS_SHORT_SAV_LABELS[sheetType] || 'সঞ্চয়') + dueHint,
-                        openingBalance: currentBalance,
+                        label: savLabel,
+                        openingBalance: openBal,
                         cells,
                         monthCollected: total,
                         monthRefund: refundAmt,
-                        closingBalance: currentBalance
+                        closingBalance: finalBal
                     });
                 });
 
@@ -12602,7 +12621,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             });
 
             groups.sort((a, b) => a.accNumber.localeCompare(b.accNumber, 'en', { numeric: true }));
-            return { dateCols, groups };
+            return { dateCols, groups, monthClosed };
         }
 
         function csOnTypeChange() {
@@ -12617,9 +12636,9 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             const badge = document.getElementById('csCountBadge');
             if (!wrap) return;
 
-            const { dateCols, groups } = csBuildMemberGroups();
+            const { dateCols, groups, monthClosed } = csBuildMemberGroups();
             const sheetType = document.getElementById('csSheetType')?.value || 'daily';
-            if (badge) badge.innerText = `মোট সদস্য: ${groups.length} জন | কালেকশন ঘর: ${dateCols.length} টি`;
+            if (badge) badge.innerText = `মোট সদস্য: ${groups.length} জন | ঘর: ${dateCols.length} টি | ${monthClosed ? 'মাস সমাপ্ত (স্থিতি গণনা সক্রিয়)' : 'মাস চলমান (স্থিতি মাস শেষে)'}`;
 
             if (groups.length === 0) {
                 wrap.innerHTML = `<div style="padding:24px; text-align:center; color:#64748b; font-weight:bold;">নির্বাচিত ধরন ও মাসে আপনার আন্ডারে কোনো সদস্য পাওয়া যায়নি।</div>`;
@@ -12634,7 +12653,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 <th rowspan="2" style="${thStyle}">ক্র নং</th>
                 <th colspan="2" style="${thStyle}">সদস্যের তথ্য</th>
                 <th colspan="2" style="${thStyle}">হিসাব ও পূর্ব স্থিতি</th>
-                <th colspan="${dateCols.length}" style="${thStyle}">${isDaily ? 'তারিখ অনুযায়ী আদায়' : (sheetType === 'weekly' ? 'তাং / বার অনুযায়ী আদায়' : 'মাসিক নির্ধারিত আদায়')}</th>
+                <th colspan="${dateCols.length}" style="${thStyle}">${isDaily ? 'তারিখ অনুযায়ী আদায়' : (sheetType === 'weekly' ? 'তাং / বার অনুযায়ী আদায়' : 'মাসিক সঞ্চয় আদায়')}</th>
                 <th rowspan="2" style="${thStyle}">মোট<br>আদায়</th>
                 <th rowspan="2" style="${thStyle}">সঞ্চয়<br>ফেরত</th>
                 <th rowspan="2" style="${thStyle}">স্থিতি<br>(মাস শেষে)</th>
@@ -12671,7 +12690,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 
                     tbody += `<td style="${tdStyle} text-align:right; font-weight:bold;">${sr.monthCollected > 0 ? csMoney(sr.monthCollected) : ''}</td>
                         <td style="${tdStyle} text-align:right; color:#b91c1c;">${!isLoan && sr.monthRefund > 0 ? csMoney(sr.monthRefund) : (isLoan ? '-' : '')}</td>
-                        <td style="${tdStyle} text-align:right; font-weight:bold;">${csMoney(sr.closingBalance)}</td>
+                        <td style="${tdStyle} text-align:right; font-weight:bold;">${monthClosed && sr.closingBalance !== null ? csMoney(sr.closingBalance) : ''}</td>
                     </tr>`;
                 });
             });
@@ -12705,14 +12724,14 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 
         // ---------- লিগাল ল্যান্ডস্কেপ পেজে বড় ঘরসহ প্রিন্ট ----------
         function csPrintSheet() {
-            const { dateCols, groups } = csBuildMemberGroups();
+            const { dateCols, groups, monthClosed } = csBuildMemberGroups();
             if (groups.length === 0) {
                 alert('প্রিন্ট করার মতো কোনো তথ্য নেই!');
                 return;
             }
             const scope = csScope();
             const sheetType = document.getElementById('csSheetType')?.value || 'daily';
-            const typeLabel = CS_TYPE_LABELS[sheetType] || '';
+            const sheetTitle = CS_SHEET_LABELS[sheetType] || 'কালেকশন শিট';
             const weekdayVal = document.getElementById('csWeekdaySelect')?.value ?? '';
             const weekdayText = (sheetType === 'weekly' && weekdayVal !== '') ? ` — ${CS_WEEKDAYS_BN[Number(weekdayVal)]}` : '';
             const ym = csMonthStr || loanTodayLocalIso().slice(0, 7);
@@ -12723,7 +12742,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 <th rowspan="2" class="col-sl">ক্র<br>নং</th>
                 <th colspan="2">সদস্যের তথ্য</th>
                 <th colspan="2">হিসাব ও স্থিতি</th>
-                <th colspan="${dateCols.length}">${isDaily ? 'তারিখ অনুযায়ী আদায়' : (sheetType === 'weekly' ? 'তাং / বার' : 'নির্ধারিত মাসিক আদায়')}</th>
+                <th colspan="${dateCols.length}">${isDaily ? 'তারিখ অনুযায়ী আদায়' : (sheetType === 'weekly' ? 'তাং / বার' : 'মাসিক সঞ্চয় আদায়')}</th>
                 <th rowspan="2" class="col-sum">মোট<br>আদায়</th>
                 <th rowspan="2" class="col-sum">সঞ্চয়<br>ফেরত</th>
                 <th rowspan="2" class="col-sum">স্থিতি</th>
@@ -12760,13 +12779,13 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 
                     tbody += `<td class="col-sum">${sr.monthCollected > 0 ? csMoney(sr.monthCollected) : ''}</td>
                         <td class="col-sum">${!isLoan && sr.monthRefund > 0 ? csMoney(sr.monthRefund) : (isLoan ? '-' : '')}</td>
-                        <td class="col-sum">${csMoney(sr.closingBalance)}</td>
+                        <td class="col-sum">${monthClosed && sr.closingBalance !== null ? csMoney(sr.closingBalance) : ''}</td>
                     </tr>`;
                 });
             });
 
             const html = `<!DOCTYPE html>
-<html lang="bn"><head><meta charset="UTF-8"><title>কালেকশন শিট - ${csEsc(typeLabel)} (${csEsc(ym)})</title>
+<html lang="bn"><head><meta charset="UTF-8"><title>${csEsc(sheetTitle)} (${csEsc(ym)})</title>
 <style>
     @page {
         size: legal landscape;
@@ -12818,14 +12837,12 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
     }
-    /* স্থায়ী তথ্য কলামগুলো পরিমিত রাখা যাতে কালেকশন ঘর বড় ও প্রশস্ত হয় */
     .col-sl { width: 24px; text-align: center; font-weight: bold; }
     .col-acc { width: 52px; text-align: center; font-weight: bold; }
     .col-name { width: 96px; text-align: left; padding-left: 4px !important; font-weight: bold; }
-    .col-type { width: 62px; text-align: left; padding-left: 4px !important; font-weight: bold; }
+    .col-type { width: 64px; text-align: left; padding-left: 4px !important; font-weight: bold; }
     .col-bal { width: 52px; text-align: right; padding-right: 3px !important; font-weight: bold; }
 
-    /* কালেকশনের ঘরগুলো প্রশস্ত ও উঁচু */
     .col-date-daily {
         min-width: 31px;
         height: 27px;
@@ -12861,7 +12878,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 <body>
     <div class="cs-head">
         <div>
-            <h2>মাসিক কালেকশন শিট — ${csEsc(typeLabel)}${csEsc(weekdayText)}</h2>
+            <h2>${csEsc(sheetTitle)}${csEsc(weekdayText)}</h2>
             <div class="cs-meta">মাস: <b>${csEsc(ym)}</b> &nbsp;|&nbsp; মাঠকর্মী/ইউজার: <b>${csEsc(scope.userName)} (${csEsc(scope.userId)})</b> &nbsp;|&nbsp; ব্রাঞ্চ: <b>${csEsc(scope.isAll ? 'সকল ব্রাঞ্চ' : scope.branch)}</b></div>
         </div>
         <div class="cs-meta" style="text-align:right;">
@@ -12901,13 +12918,12 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 <div style="background:#f8fafc; padding:24px; border-radius:14px; border:1px solid #cbd5e1;">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:2px solid #1e3c72; padding-bottom:12px; margin-bottom:20px;">
                         <div>
-                            <h3 style="margin:0; color:#1e3c72; font-size:22px;">লেনদেন — কালেকশন শিট (মাসিক)</h3>
-                            <p style="margin:4px 0 0; font-size:13px; color:#64748b;">ধরন, বার ও মাস অনুযায়ী কালেকশন শিট তৈরি ও লিগাল ল্যান্ডস্কেপ পেজে প্রিন্ট করুন</p>
+                            <h3 style="margin:0; color:#1e3c72; font-size:22px;">লেনদেন — কালেকশন শিট</h3>
+                            <p style="margin:4px 0 0; font-size:13px; color:#64748b;">দৈনিক, সাপ্তাহিক ও মাসিক কালেকশন শিট তৈরি ও লিগাল ল্যান্ডস্কেপ পেজে প্রিন্ট করুন</p>
                         </div>
                         <span style="background:#e3f2fd; color:#1e3c72; padding:6px 14px; border-radius:20px; font-weight:bold; font-size:13px;">COLLECTION SHEET</span>
                     </div>
 
-                    <!-- সংগ্রাহক ইউজারের তথ্য -->
                     <div style="background:#ffffff; padding:16px 18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:16px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
                         <h4 style="margin:0 0 12px; color:#1e3c72; font-size:15px;">সংগ্রাহক (লগইন ইউজার) এর তথ্য</h4>
                         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:12px;">
@@ -12930,7 +12946,6 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                         </div>
                     </div>
 
-                    <!-- ফিল্টার ও প্রিন্ট -->
                     <div style="background:#eef4ff; padding:16px 18px; border-radius:12px; border:1px solid #90caf9; margin-bottom:18px;">
                         <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:end;">
                             <div>
@@ -12940,10 +12955,9 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                             <div>
                                 <label for="csSheetType" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">শিটের ধরন:</label>
                                 <select id="csSheetType" onchange="csOnTypeChange()" style="padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">
-                                    <option value="daily">দৈনিক (সকল দৈনিক সদস্য)</option>
+                                    <option value="daily">দৈনিক (ঋণ ও দৈনিক সঞ্চয়)</option>
                                     <option value="weekly">সাপ্তাহিক (সব বার / নির্দিষ্ট বার)</option>
-                                    <option value="monthly">মাসিক (১ ঘর)</option>
-                                    <option value="monthly_interest">মাসিক ইন্টারেস্ট (১ ঘর)</option>
+                                    <option value="monthly">মাসিক (মাসিক সঞ্চয়)</option>
                                 </select>
                             </div>
                             <div id="csWeekdayWrap" style="display:none;">
@@ -12963,7 +12977,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                             <button type="button" onclick="csPrintSheet()" style="padding:10px 22px; background:#7c3aed; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">প্রিন্ট (Legal Landscape)</button>
                         </div>
                         <div style="margin-top:10px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:12.5px; color:#1e3c72;">
-                            <span>বিঃদ্রঃ মাসের মাঝখানে পুনরায় শিট প্রিন্ট করলে ইতিমধ্যে জমা হওয়া আদায় ও সঞ্চয় ফেরত স্বয়ংক্রিয়ভাবে নির্ধারিত তারিখের ঘরে দেখাবে।</span>
+                            <span>বিঃদ্রঃ মাসের মাঝে প্রিন্ট করলে জমা হওয়া কিস্তির ঘর ভরাট থাকবে; স্থিতির চূড়ান্ত হিসাব মাস শেষ হওয়ার পর কার্যকর হবে।</span>
                             <span id="csCountBadge" style="background:#e0f2fe; color:#0369a1; padding:3px 12px; border-radius:14px; font-weight:bold;">মোট সদস্য: 0 জন</span>
                         </div>
                     </div>
