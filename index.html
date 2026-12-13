@@ -11485,27 +11485,52 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         //   (Savings-1 এ মুনাফা যে সূত্রে হিসাব হয় এটা সেই একই সূত্র, শুধু পুরো n এর বদলে আসলে যত কিস্তি জমা হয়েছে তত)
         // প্রদেয় মুনাফা = অর্জিত মুনাফা x নিয়মের শতাংশ (মেয়াদ পূর্ণ / মেয়াদের আগে)
         // মোট ফেরত = জমা + প্রদেয় মুনাফা - কর্তন
-        function srfCompute(rec, todayIso, deduction) {
+       function srfCompute(rec, todayIso, deduction, requestedPrincipal) {
             const typeKey = rec.savingsTypeKey || ({ 'দৈনিক': 'daily', 'সাপ্তাহিক': 'weekly', 'মাসিক': 'monthly' })[rec.savingsType] || '';
             const inst = Number(rec.installmentAmount) || 0;
-            const principal = srfR2(rec.paidAmount);
+            const totalBalance = srfR2(rec.paidAmount);
             const rate = Number(rec.interestPercent) || (parseFloat(loanBanglaDigitsToEnglish(rec.interestRate || '').replace(/[^\d.]/g, '')) || 0);
             const perYear = SRF_PER_YEAR[typeKey] || 12;
- 
-            const m = inst > 0 ? principal / inst : 0;
-            const accrued = srfR2(inst > 0 ? inst * (rate / 100) * ((m * (m + 1)) / 2) / perYear : 0);
- 
+
             const maturity = rec.maturityDate || '';
             const matured = !!maturity && srfDayNum(todayIso) >= srfDayNum(maturity);
-            const percent = matured ? SRF_MATURE_PROFIT_PERCENT : SRF_EARLY_PROFIT_PERCENT;
-            const profitPaid = srfR2(accrued * percent / 100);
- 
+
+            // মেয়াদ পূর্ণ হলে পুরো জমা মূলধন ফেরত যাবে; মেয়াদের আগে ইউজারের লেখা আংশিক বা পুরো মূলধন ফেরত যাবে
+            let req = (requestedPrincipal === undefined || requestedPrincipal === null || requestedPrincipal === '')
+                ? totalBalance
+                : srfR2(Math.max(0, Number(requestedPrincipal) || 0));
+            if (matured) req = totalBalance;
+            const principal = Math.min(totalBalance, req);
+            const remainingBalance = srfR2(Math.max(0, totalBalance - principal));
+            const isFullRefund = remainingBalance <= 0.004;
+
+            // মুনাফা গণনা: যদি আগে আংশিক ফেরত নেওয়া হয়ে থাকে (profitStartDate থাকে), তবে ওই তারিখের পর থেকে
+            // জমা থাকা মূলধনের ওপর নতুন করে দিন/সপ্তাহ/মাস অনুযায়ী মুনাফা হিসাব হবে
+            const profitStart = rec.profitStartDate || rec.date || '';
+            let accrued = 0;
+            if (profitStart && rec.profitStartDate) {
+                const daysElapsed = Math.max(0, Math.round(srfDayNum(todayIso) - srfDayNum(profitStart)));
+                accrued = srfR2(totalBalance * (rate / 100) * (daysElapsed / 365));
+            } else {
+                const m = inst > 0 ? totalBalance / inst : 0;
+                accrued = srfR2(inst > 0 ? totalBalance * (rate / 100) * ((m * (m + 1)) / 2) / perYear : 0);
+            }
+
+            // মেয়াদের আগে ভাঙলে কোনো মুনাফা পাবে না (0); শুধু মেয়াদ পূর্ণ হলেই মুনাফা পাবে
+            const percent = matured ? SRF_MATURE_PROFIT_PERCENT : 0;
+            const profitPaid = matured ? srfR2(accrued * percent / 100) : 0;
+
             const ded = srfR2(Math.max(0, Number(deduction) || 0));
             const gross = srfR2(principal + profitPaid);
             const total = srfR2(gross - ded);
             const daysLeft = maturity ? Math.max(0, Math.round(srfDayNum(maturity) - srfDayNum(todayIso))) : 0;
- 
-            return { typeKey, inst, principal, rate, perYear, installmentsPaid: m, accrued, matured, percent, profitPaid, deduction: ded, gross, total, daysLeft, refundType: matured ? 'maturity' : 'early' };
+
+            return {
+                typeKey, inst, totalBalance, principal, remainingBalance, isFullRefund,
+                rate, perYear, installmentsPaid: inst > 0 ? totalBalance / inst : 0,
+                accrued, matured, percent, profitPaid, deduction: ded, gross, total, daysLeft,
+                refundType: matured ? 'maturity' : (isFullRefund ? 'early_full' : 'early_partial')
+            };
         }
  
         // ---------- ডাটা আনা ----------
@@ -11588,29 +11613,31 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         //  • ইতিমধ্যে অন্য কেউ কালেকশন/এডিট করে ফেললে (জমা বা সংস্করণ বদলালে) আটকায়
         //  • ফেরতের হিসাব ডাটাবেজের সর্বশেষ তথ্য দিয়ে আবার করা হয়
         //  • ট্রানজ্যাকশন নম্বর ইউজারের নিজস্ব দৈনিক কাউন্টারে, তাই অনেক ইউজারে ডুপ্লিকেট বা ভিড় হয় না
-        async function srfRefundTx(accNo, loadedPaid, loadedVersion, deduction, scope, runDate) {
+      async function srfRefundTx(accNo, loadedPaid, loadedVersion, requestedPrincipal, deduction, scope, runDate) {
             return await window.runTransaction(window.db, async (tx) => {
                 const ref = window.doc(window.db, "savings", accNo);
                 const snap = await tx.get(ref);
                 if (!snap.exists()) throw new Error('SRF_MISSING');
                 const acc = snap.data() || {};
- 
+
                 if (!srfInScope(acc, scope)) throw new Error('SRF_BRANCH');
                 if (srfIsClosed(acc)) throw new Error('SRF_CLOSED');
                 if (Math.abs(srfR2(acc.paidAmount) - loadedPaid) > 0.004 || srfVersion(acc) !== loadedVersion) {
                     throw new Error('SRF_CONFLICT');
                 }
- 
-                const calc = srfCompute(acc, runDate, deduction);
-                if (calc.principal <= 0) throw new Error('SRF_NO_DEPOSIT');
+
+                const calc = srfCompute(acc, runDate, deduction, requestedPrincipal);
+                if (calc.totalBalance <= 0) throw new Error('SRF_NO_DEPOSIT');
+                if (calc.principal <= 0) throw new Error('SRF_ZERO_REFUND');
+                if (calc.principal > calc.totalBalance + 0.004) throw new Error('SRF_OVER_PRINCIPAL');
                 if (calc.deduction > calc.gross + 0.004) throw new Error('SRF_BAD_DEDUCTION');
- 
+
                 const userKey = srfUserKey(scope.userId);
                 const ymd = srfYmd(runDate);
                 const dailyRef = window.doc(window.db, "refund_daily", `${userKey}_${ymd}`);
                 const dailySnap = await tx.get(dailyRef);
                 const d = dailySnap.exists() ? (dailySnap.data() || {}) : {};
- 
+
                 let seq = (parseInt(d.seq, 10) || 0) + 1;
                 let txnNumber = '';
                 let txnRef = null;
@@ -11623,10 +11650,11 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                     seq += 1;
                 }
                 if (!free) throw new Error('SRF_TXN_NUMBER');
- 
+
                 const nowIso = new Date().toISOString();
- 
-                // ১) ফেরতের রেকর্ড
+                const shouldClose = calc.matured || calc.isFullRefund;
+
+                // ১) ফেরতের লেনদেন রেকর্ড
                 tx.set(txnRef, {
                     txnNumber: txnNumber,
                     savingsAccNumber: accNo,
@@ -11643,35 +11671,56 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                     installmentAmount: calc.inst,
                     installmentsPaid: calc.inst > 0 ? Math.floor(calc.installmentsPaid + 1e-9) : 0,
                     interestPercent: calc.rate,
+                    balanceBefore: calc.totalBalance,
                     principalAmount: calc.principal,
+                    remainingBalanceAfter: calc.remainingBalance,
                     profitAccrued: calc.accrued,
                     profitPercentApplied: calc.percent,
                     profitPaid: calc.profitPaid,
                     deductionAmount: calc.deduction,
                     totalRefund: calc.total,
+                    accountClosed: shouldClose,
+                    profitResetFromDate: shouldClose ? '' : runDate,
                     refundedByUserId: scope.userId,
                     refundedByUserName: scope.userName,
                     refundedByBranch: scope.branch,
                     createdAt: nowIso
                 });
- 
-                // ২) সেভিং/ডিপিএস হিসাব বন্ধ
+
+                // ২) সেভিং/ডিপিএস হিসাব আপডেট:
+                //    - পুরো টাকা বা মেয়াদ পূর্ণ হলে Closed হবে
+                //    - মেয়াদের আগে আংশিক ফেরত হলে হিসাব Active থাকবে, বাকি মূলধন paidAmount এ বসবে,
+                //      এবং আজকের তারিখ (runDate) থেকে বাকি টাকার ওপর নতুন করে মুনাফা গণনা শুরু হবে
                 const accUpdate = {
-                    status: 'Closed',
-                    closedAt: nowIso,
-                    closedDate: runDate,
-                    refundTxnNumber: txnNumber,
-                    refundType: calc.refundType,
-                    refundPrincipal: calc.principal,
-                    refundProfit: calc.profitPaid,
-                    refundDeduction: calc.deduction,
-                    refundAmount: calc.total,
+                    paidAmount: shouldClose ? 0 : calc.remainingBalance,
+                    paidInstallments: (!shouldClose && calc.inst > 0) ? Math.floor(calc.remainingBalance / calc.inst + 1e-9) : 0,
+                    lastRefundTxnNumber: txnNumber,
+                    lastRefundDate: runDate,
+                    lastRefundPrincipal: calc.principal,
+                    lastRefundAmount: calc.total,
+                    totalRefundedPrincipal: srfR2((Number(acc.totalRefundedPrincipal) || 0) + calc.principal),
                     refundedByUserId: scope.userId,
                     refundedByUserName: scope.userName,
                     updatedAt: nowIso
                 };
+
+                if (shouldClose) {
+                    accUpdate.status = 'Closed';
+                    accUpdate.closedAt = nowIso;
+                    accUpdate.closedDate = runDate;
+                    accUpdate.refundTxnNumber = txnNumber;
+                    accUpdate.refundType = calc.refundType;
+                    accUpdate.refundPrincipal = calc.principal;
+                    accUpdate.refundProfit = calc.profitPaid;
+                    accUpdate.refundDeduction = calc.deduction;
+                    accUpdate.refundAmount = calc.total;
+                } else {
+                    accUpdate.status = 'Active';
+                    accUpdate.profitStartDate = runDate; // আজকের পরের দিন থেকে বাকি মূলধনের ওপর নতুন মুনাফা গণনা হবে
+                    accUpdate.installmentsCompleted = false;
+                }
                 tx.update(ref, accUpdate);
- 
+
                 // ৩) ইউজারের আজকের ফেরতের মোট
                 const daily = {
                     userId: scope.userId,
@@ -11683,8 +11732,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                     updatedAt: nowIso
                 };
                 tx.set(dailyRef, daily);
- 
-                return { txnNumber, calc, accUpdate, daily };
+
+                return { txnNumber, calc, accUpdate, daily, shouldClose };
             });
         }
  
@@ -11695,6 +11744,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             if (m === 'SRF_MISSING') return 'এই হিসাবটি আর পাওয়া যাচ্ছে না।';
             if (m === 'SRF_BRANCH') return 'এই হিসাবটি আপনার ব্রাঞ্চের নয়!';
             if (m === 'SRF_NO_DEPOSIT') return 'এই হিসাবে কোনো টাকা জমা নেই, তাই ফেরত দেওয়ার কিছু নেই।';
+            if (m === 'SRF_ZERO_REFUND') return 'ফেরত দেওয়ার মূলধনের পরিমাণ ০-এর বেশি হতে হবে।';
+            if (m === 'SRF_OVER_PRINCIPAL') return 'জমা টাকার চেয়ে বেশি মূলধন ফেরত দেওয়া যাবে না।';
             if (m === 'SRF_BAD_DEDUCTION') return 'কর্তনের টাকা জমা ও মুনাফার মোটের বেশি হতে পারে না।';
             if (m === 'SRF_TXN_NUMBER') return 'ট্রানজ্যাকশন নম্বর তৈরি করা যায়নি, আবার চেষ্টা করুন।';
             return 'ফেরত দিতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + (m || '');
@@ -11996,27 +12047,40 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 return;
             }
  
-            // ফেরতের হিসাব
-            const canRefund = calc.principal > 0;
+           // ফেরতের হিসাব
+            const canRefund = calc.totalBalance > 0;
+            const profitInfoLine = rec.profitStartDate
+                ? `<div style="margin-bottom:10px; padding:8px 12px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; color:#1e40af; font-size:13px; font-weight:bold;">পূর্বের আংশিক ফেরতের পর ${srfDate(rec.profitStartDate)} তারিখ থেকে অবশিষ্ট জমার ওপর নতুন মুনাফা গণনা চলছে।</div>`
+                : '';
+
             html += `
                 <div style="background:#ffffff; padding:18px; border-radius:12px; border:2px solid #1e3c72; margin-bottom:16px; box-shadow:0 6px 18px rgba(0,0,0,0.05);">
-                    <h4 style="margin:0 0 6px; color:#1e3c72; font-size:16px;">ফেরতের হিসাব — ${calc.matured ? 'মেয়াদ পূর্ণ' : 'মেয়াদের আগে ফেরত'}</h4>
-                    <div style="margin-bottom:14px; font-size:13px; color:#64748b;">
+                    <h4 style="margin:0 0 6px; color:#1e3c72; font-size:16px;">ফেরতের হিসাব — ${calc.matured ? 'মেয়াদ পূর্ণ' : 'মেয়াদের আগে আংশিক / পূর্ণ ফেরত'}</h4>
+                    <div style="margin-bottom:12px; font-size:13px; color:#64748b;">
                         ${calc.matured
-                            ? `মেয়াদ পূর্ণ হওয়ায় অর্জিত মুনাফার ${SRF_MATURE_PROFIT_PERCENT}% প্রযোজ্য।`
-                            : `মেয়াদ শেষ হতে ${calc.daysLeft} দিন বাকি। মেয়াদের আগে ফেরত নেওয়ায় অর্জিত মুনাফার ${SRF_EARLY_PROFIT_PERCENT}% প্রযোজ্য, জমা টাকা সম্পূর্ণ ফেরত যাবে।`}
+                            ? `মেয়াদ পূর্ণ হওয়ায় সম্পূর্ণ জমা ও অর্জিত মুনাফার ${SRF_MATURE_PROFIT_PERCENT}% ফেরত দিয়ে হিসাব বন্ধ হবে।`
+                            : `মেয়াদের আগে ভাঙলে কোনো মুনাফা পাওয়া যাবে না (০ টাকা)। গ্রাহকের চাহিদা অনুযায়ী যেকোনো পরিমাণ মূলধন ফেরত দিতে পারেন; ফেরত দেওয়ার পর অবশিষ্ট টাকার ওপর আজকের পরের দিন থেকে নতুন করে মুনাফা তৈরি হবে।`}
                     </div>
+                    ${profitInfoLine}
                     ${canRefund ? '' : `<div style="margin-bottom:14px; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#991b1b; font-weight:bold;">এই হিসাবে কোনো টাকা জমা নেই, তাই ফেরত দেওয়ার কিছু নেই।</div>`}
-                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:14px; align-items:end;">
-                        ${srfTile('মোট জমা (মূল টাকা)', srfTk(calc.principal), 'blue')}
-                        ${srfTile('অর্জিত মুনাফা', srfTk(calc.accrued))}
-                        ${srfTile(`প্রদেয় মুনাফা (${calc.percent}%)`, srfTk(calc.profitPaid), 'green')}
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(195px, 1fr)); gap:14px; align-items:end;">
+                        ${srfTile('বর্তমান মোট জমা (মূলধন)', srfTk(calc.totalBalance), 'blue')}
                         <div>
-                            <label for="srfDeduction" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">কর্তন / চার্জ (যদি থাকে):</label>
-                            <input type="number" id="srfDeduction" min="0" step="any" ${canRefund ? '' : 'disabled'} oninput="srfOnDeductionInput()" placeholder="0" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                            <label for="srfPrincipalInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ফেরত দেওয়ার মূলধন (টাকা):</label>
+                            <input type="number" id="srfPrincipalInput" min="0" max="${calc.totalBalance}" step="any" value="${calc.totalBalance}" ${(!canRefund || calc.matured) ? 'readonly' : ''} oninput="srfOnAmountInput()" style="width:100%; padding:10px 12px; border:2px solid #0284c7; border-radius:8px; box-sizing:border-box; background:${(!canRefund || calc.matured) ? '#eef2f6' : 'white'}; font-weight:bold; font-size:15px;">
                         </div>
                         <div>
-                            <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মোট ফেরতযোগ্য:</label>
+                            <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ফেরতের পর অবশিষ্ট জমা:</label>
+                            <input type="text" id="srfRemainingView" readonly value="${srfTk(0)}" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#f8fafc; font-weight:bold;">
+                        </div>
+                        ${srfTile('পূর্বের অর্জিত মুনাফা', calc.matured ? srfTk(calc.accrued) : `${srfTk(calc.accrued)} (বাতিল)`)}
+                        ${srfTile(`প্রদেয় মুনাফা (${calc.percent}%)`, srfTk(calc.profitPaid), calc.profitPaid > 0 ? 'green' : 'amber')}
+                        <div>
+                            <label for="srfDeduction" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">কর্তন / চার্জ (যদি থাকে):</label>
+                            <input type="number" id="srfDeduction" min="0" step="any" ${canRefund ? '' : 'disabled'} oninput="srfOnAmountInput()" placeholder="0" style="width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:white; font-weight:bold;">
+                        </div>
+                        <div>
+                            <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সর্বমোট ফেরতযোগ্য:</label>
                             <input type="text" id="srfTotalView" readonly value="${srfMoney(calc.total)}" style="width:100%; padding:10px 12px; border:2px solid #16a34a; border-radius:8px; box-sizing:border-box; background:#dcfce7; color:#15803d; font-weight:bold; font-size:17px;">
                         </div>
                     </div>
@@ -12027,63 +12091,90 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                     </div>
                 </div>`;
             panel.innerHTML = html;
+            srfOnAmountInput();
         }
- 
-        function srfOnDeductionInput() {
+
+        function srfReadPrincipal() {
+            const raw = document.getElementById('srfPrincipalInput')?.value;
+            if (raw === undefined || raw === null || String(raw).trim() === '') return 0;
+            const v = parseFloat(raw);
+            return Number.isNaN(v) || v < 0 ? 0 : srfR2(v);
+        }
+
+        function srfOnAmountInput() {
             if (!srfSelected || srfIsClosed(srfSelected)) return;
+            const reqPrincipal = srfReadPrincipal();
             const ded = srfReadDeduction();
-            const calc = srfCompute(srfSelected, srfRunDate, ded);
+            const calc = srfCompute(srfSelected, srfRunDate, ded, reqPrincipal);
+
             const totalEl = document.getElementById('srfTotalView');
+            const remEl = document.getElementById('srfRemainingView');
             const hintEl = document.getElementById('srfHint');
+
             if (totalEl) totalEl.value = srfMoney(calc.total);
+            if (remEl) remEl.value = srfTk(calc.remainingBalance);
+
             if (hintEl) {
-                if (ded > calc.gross + 0.004) {
+                if (reqPrincipal > calc.totalBalance + 0.004) {
+                    hintEl.style.color = '#b91c1c';
+                    hintEl.innerText = `সর্বোচ্চ ${srfTk(calc.totalBalance)} পর্যন্ত মূলধন ফেরত দেওয়া যাবে।`;
+                } else if (reqPrincipal <= 0) {
+                    hintEl.style.color = '#b91c1c';
+                    hintEl.innerText = 'ফেরত দেওয়ার মূলধন ০-এর বেশি লিখুন।';
+                } else if (ded > calc.gross + 0.004) {
                     hintEl.style.color = '#b91c1c';
                     hintEl.innerText = `কর্তন সর্বোচ্চ ${srfTk(calc.gross)} হতে পারে।`;
-                } else if (ded > 0) {
-                    hintEl.style.color = '#92400e';
-                    hintEl.innerText = `${srfTk(calc.gross)} থেকে কর্তন ${srfTk(ded)} বাদ গিয়ে ${srfTk(calc.total)} ফেরত যাবে।`;
+                } else if (!calc.matured && !calc.isFullRefund) {
+                    hintEl.style.color = '#1e40af';
+                    hintEl.innerText = `আংশিক ফেরত: ${srfTk(calc.principal)} ফেরত দেওয়ার পর ${srfTk(calc.remainingBalance)} জমা থাকবে এবং আগামীকাল থেকে ওই টাকার ওপর নতুন মুনাফা শুরু হবে।`;
                 } else {
-                    hintEl.innerText = '';
+                    hintEl.style.color = '#15803d';
+                    hintEl.innerText = `সম্পূর্ণ ফেরত: মোট ${srfTk(calc.total)} ফেরত দিয়ে হিসাবটি বন্ধ হয়ে যাবে।`;
                 }
             }
         }
- 
+
         async function srfRefund() {
             if (isSrfBusy) return;
             if (!srfSelected || srfIsClosed(srfSelected)) return;
             const rec = srfSelected;
- 
+
             if (loanTodayLocalIso() !== srfRunDate) {
                 alert('তারিখ বদলে গেছে। আবার সার্চ করে নতুন তারিখের হিসাবে ফেরত দিন।');
                 return;
             }
- 
+
+            const reqPrincipal = srfReadPrincipal();
             const ded = srfReadDeduction();
-            const calc = srfCompute(rec, srfRunDate, ded);
-            if (calc.principal <= 0) { alert('এই হিসাবে কোনো টাকা জমা নেই।'); return; }
+            const calc = srfCompute(rec, srfRunDate, ded, reqPrincipal);
+
+            if (calc.totalBalance <= 0) { alert('এই হিসাবে কোনো টাকা জমা নেই।'); return; }
+            if (reqPrincipal <= 0) { alert('ফেরত দেওয়ার মূলধন ০-এর বেশি লিখুন।'); return; }
+            if (reqPrincipal > calc.totalBalance + 0.004) { alert(`সর্বোচ্চ ${srfTk(calc.totalBalance)} পর্যন্ত ফেরত দেওয়া যাবে।`); return; }
             if (ded > calc.gross + 0.004) { alert(`কর্তন সর্বোচ্চ ${srfTk(calc.gross)} হতে পারে।`); return; }
- 
+
             const no = srfNo(rec);
             const name = (srfMember && srfMember.name) || rec.memberName || '-';
+            const willClose = calc.matured || calc.isFullRefund;
             const ok = confirm(
-                `সঞ্চয় ফেরত দেবেন? (এরপর হিসাব বন্ধ হয়ে যাবে)\n\n` +
+                `${willClose ? 'সম্পূর্ণ সঞ্চয় ফেরত দেবেন? (হিসাব বন্ধ হয়ে যাবে)' : 'আংশিক সঞ্চয় ফেরত দেবেন? (বাকি টাকায় নতুন করে মুনাফা চলবে)'}\n\n` +
                 `সদস্য: ${name}\n` +
                 `হিসাব নং: ${no}\n` +
-                `${calc.matured ? 'মেয়াদ পূর্ণ' : 'মেয়াদের আগে ফেরত'}\n` +
-                `জমা: ${srfTk(calc.principal)}\n` +
+                `বর্তমান জমা: ${srfTk(calc.totalBalance)}\n` +
+                `ফেরত মূলধন: ${srfTk(calc.principal)}\n` +
+                `অবশিষ্ট জমা: ${srfTk(calc.remainingBalance)}\n` +
                 `মুনাফা: ${srfTk(calc.profitPaid)}\n` +
                 `কর্তন: ${srfTk(calc.deduction)}\n` +
-                `মোট ফেরত: ${srfTk(calc.total)}`
+                `সর্বমোট ফেরত: ${srfTk(calc.total)}`
             );
             if (!ok) return;
- 
+
             isSrfBusy = true;
             const btn = document.getElementById('srfRefundBtn');
             if (btn) { btn.disabled = true; btn.innerText = 'অপেক্ষা করুন...'; }
             try {
                 const scope = srfScope();
-                const res = await srfRefundTx(no, srfR2(rec.paidAmount), srfVersion(rec), ded, scope, srfRunDate);
+                const res = await srfRefundTx(no, srfR2(rec.paidAmount), srfVersion(rec), reqPrincipal, ded, scope, srfRunDate);
                 Object.assign(rec, res.accUpdate);
                 srfDaily = { count: res.daily.count, total: res.daily.total, seq: res.daily.seq };
                 srfRenderDaily();
@@ -12093,7 +12184,9 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                     `ফেরত সফলভাবে সম্পন্ন হয়েছে!\n` +
                     `ট্রানজ্যাকশন নং: ${res.txnNumber}\n` +
                     `মোট ফেরত: ${srfTk(res.calc.total)}\n` +
-                    `(জমা ${srfTk(res.calc.principal)} + মুনাফা ${srfTk(res.calc.profitPaid)} - কর্তন ${srfTk(res.calc.deduction)})`
+                    (res.shouldClose
+                        ? `(হিসাবটি সম্পূর্ণ ফেরত হয়ে বন্ধ হয়েছে)`
+                        : `(অবশিষ্ট জমা ${srfTk(res.calc.remainingBalance)} — আজকের পরের দিন থেকে নতুন মুনাফা শুরু হবে)`)
                 );
             } catch (e) {
                 console.error(e);
