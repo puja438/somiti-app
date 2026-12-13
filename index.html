@@ -13133,7 +13133,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             return `${y}-${m}-${d}`;
         }
 
-        // হিসাবের বকেয়া কিস্তি ও বকেয়া টাকা নির্ণয়
+       // নির্ধারিত তারিখ পেরিয়ে গেলে (nextDueDate < todayIso) তবেই প্রকৃত বকেয়া হিসেবে গণ্য হবে;
+        // নিয়মিত সদস্য বা আজ/আগামী তারিখের কিস্তি বকেয়ায় আসবে না।
         function dueCalcAccount(kind, rec, todayIso) {
             const typeKey = dueTypeKeyOf(kind, rec);
             const inst = dueR2(rec.installmentAmount);
@@ -13144,49 +13145,59 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 
             const startIso = kind === 'loan'
                 ? (rec.disbursementDate || rec.date || '')
-                : (rec.date || rec.createdAt?.slice(0, 10) || '');
+                : (rec.date || (rec.createdAt ? String(rec.createdAt).slice(0, 10) : ''));
 
             if (!startIso) return null;
 
-            const startDay = dueDayNum(startIso);
             const todayDay = dueDayNum(todayIso);
-            if (Number.isNaN(startDay) || Number.isNaN(todayDay) || todayDay < startDay) return null;
+            if (Number.isNaN(todayDay)) return null;
 
-            let expectedInst = 0;
+            // পরবর্তী কিস্তির নির্ধারিত তারিখ:
+            // ডাটাবেজে nextDueDate / dueDate থাকলে তা নেওয়া হবে, নাহলে শুরু তারিখ + পরিশোধিত কিস্তি অনুযায়ী হিসাব হবে
+            let nextDueDate = String(rec.nextDueDate || rec.dueDate || '').trim();
+            if (!nextDueDate) {
+                nextDueDate = dueAdvanceDate(startIso, paidInst, typeKey);
+            }
+
+            const dueDay = dueDayNum(nextDueDate);
+            if (Number.isNaN(dueDay)) return null;
+
+            // নির্ধারিত তারিখ আজকের দিন বা তার পরে হলে কোনো বকেয়া নেই (নিয়মিত সদস্য)
+            if (dueDay >= todayDay) return null;
+
+            // নির্ধারিত তারিখ পেরিয়ে গেছে — কয়টি কিস্তি ওভারডিউ হয়েছে তা হিসাব
+            let overdueInst = 0;
             if (typeKey === 'daily') {
-                expectedInst = Math.floor(todayDay - startDay) + 1;
+                overdueInst = Math.floor(todayDay - dueDay) + 1;
             } else if (typeKey === 'weekly') {
-                expectedInst = Math.floor((todayDay - startDay) / 7) + 1;
+                overdueInst = Math.floor((todayDay - dueDay) / 7) + 1;
             } else {
                 // মাসিক / মাসিক ইন্টারেস্ট
-                let monthsDiff = (Number(todayIso.slice(0, 4)) - Number(startIso.slice(0, 4))) * 12 +
-                    (Number(todayIso.slice(5, 7)) - Number(startIso.slice(5, 7)));
-                if (Number(todayIso.slice(8, 10)) >= Number(startIso.slice(8, 10))) {
-                    monthsDiff += 1;
+                let mDiff = (Number(todayIso.slice(0, 4)) - Number(nextDueDate.slice(0, 4))) * 12 +
+                    (Number(todayIso.slice(5, 7)) - Number(nextDueDate.slice(5, 7)));
+                if (Number(todayIso.slice(8, 10)) >= Number(nextDueDate.slice(8, 10))) {
+                    mDiff += 1;
                 }
-                expectedInst = Math.max(0, monthsDiff);
+                overdueInst = Math.max(1, mDiff);
             }
 
+            // মোট কিস্তির সীমা থাকলে তার বেশি ওভারডিউ কিস্তি হবে না
+            const totalInstLimit = Number(rec.totalInstallments) || 0;
+            if (totalInstLimit > 0) {
+                const maxRemainingInst = Math.max(0, totalInstLimit - paidInst);
+                overdueInst = Math.min(overdueInst, maxRemainingInst);
+            }
+
+            if (overdueInst <= 0) return null;
+
+            let dueAmount = dueR2(overdueInst * inst);
+
+            // ঋণের ক্ষেত্রে অবশিষ্ট পাওনার বেশি বকেয়া দেখানো হবে না
             if (kind === 'loan' && !rec.isInterestOnly && typeKey !== 'monthly_interest') {
-                const totalInst = Number(rec.totalInstallments) || 0;
-                if (totalInst > 0) expectedInst = Math.min(expectedInst, totalInst);
-            }
-
-            const dueInst = Math.max(0, expectedInst - paidInst);
-            if (dueInst <= 0) return null;
-
-            let dueAmount = dueR2(dueInst * inst);
-
-            // ঋণের ক্ষেত্রে অবশিষ্ট মূল/মোট পাওনার বেশি বকেয়া হবে না
-            if (kind === 'loan') {
-                if (rec.isInterestOnly || typeKey === 'monthly_interest') {
-                    // মাসিক ইন্টারেস্টে ইন্টারেস্ট কিস্তি বকেয়া থাকে
-                } else {
-                    const cap = Number(rec.totalPayable) || ((Number(rec.totalInstallments) || 0) * inst);
-                    if (cap > 0) {
-                        const remPayable = dueR2(Math.max(0, cap - paidAmt));
-                        dueAmount = Math.min(dueAmount, remPayable);
-                    }
+                const cap = Number(rec.totalPayable) || (totalInstLimit * inst);
+                if (cap > 0) {
+                    const remPayable = dueR2(Math.max(0, cap - paidAmt));
+                    dueAmount = Math.min(dueAmount, remPayable);
                 }
             }
 
@@ -13196,8 +13207,6 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 ? String(rec.loanAccountNumber || rec.id || '').trim()
                 : String(rec.savingsAccNumber || rec.id || '').trim();
 
-            const nextDueDate = dueAdvanceDate(startIso, paidInst, typeKey);
-
             return {
                 uid: `${kind}_${accNo}`,
                 kind,
@@ -13205,7 +13214,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 typeKey,
                 typeLabel: `${kind === 'loan' ? 'ঋণ' : 'সঞ্চয়'} (${DUE_TYPE_LABELS[typeKey] || typeKey})`,
                 installmentAmount: inst,
-                dueInst,
+                dueInst: overdueInst,
                 dueAmount,
                 nextDueDate
             };
