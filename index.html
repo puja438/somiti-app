@@ -13135,90 +13135,48 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
 
        // নির্ধারিত তারিখ পেরিয়ে গেলে (nextDueDate < todayIso) তবেই প্রকৃত বকেয়া হিসেবে গণ্য হবে;
         // নিয়মিত সদস্য বা আজ/আগামী তারিখের কিস্তি বকেয়ায় আসবে না।
-        function dueCalcAccount(kind, rec, todayIso) {
-            const typeKey = dueTypeKeyOf(kind, rec);
-            const inst = dueR2(rec.installmentAmount);
-            if (inst <= 0) return null;
+        
+// Trans-1-এর একই নিয়মে Trans-4-এর বকেয়া হিসাব
+function dueCalcAccount(kind, rec, todayIso) {
+    try {
+        // Trans-1-এর schedule ও due info ব্যবহার করা হচ্ছে
+        const sch = colSchedule(kind, rec);
+        if (!sch || !sch.startIso || sch.inst <= 0) return null;
 
-            const paidAmt = dueR2(rec.paidAmount);
-            const paidInst = Math.max(0, Math.floor(paidAmt / inst + 1e-9));
+        const info = colDueInfo(
+            sch,
+            todayIso,
+            rec.lastCollectionDate
+        );
 
-            const startIso = kind === 'loan'
-                ? (rec.disbursementDate || rec.date || '')
-                : (rec.date || (rec.createdAt ? String(rec.createdAt).slice(0, 10) : ''));
+        // প্রকৃত বকেয়া না থাকলে তালিকায় আসবে না
+        if (!info || info.overdue <= 0) return null;
 
-            if (!startIso) return null;
+        const typeKey = sch.typeKey;
+        const totalInstLimit = Number(rec.totalInstallments) || 0;
 
-            const todayDay = dueDayNum(todayIso);
-            if (Number.isNaN(todayDay)) return null;
+        const accNo = kind === 'loan'
+            ? String(rec.loanAccountNumber || rec.id || '').trim()
+            : String(rec.savingsAccNumber || rec.id || '').trim();
 
-            // পরবর্তী কিস্তির নির্ধারিত তারিখ:
-            // ডাটাবেজে nextDueDate / dueDate থাকলে তা নেওয়া হবে, নাহলে শুরু তারিখ + পরিশোধিত কিস্তি অনুযায়ী হিসাব হবে
-            let nextDueDate = String(rec.nextDueDate || rec.dueDate || '').trim();
-            if (!nextDueDate) {
-                nextDueDate = dueAdvanceDate(startIso, paidInst, typeKey);
-            }
+        if (!accNo) return null;
 
-            const dueDay = dueDayNum(nextDueDate);
-            if (Number.isNaN(dueDay)) return null;
-
-            // নির্ধারিত তারিখ আজকের দিন বা তার পরে হলে কোনো বকেয়া নেই (নিয়মিত সদস্য)
-            if (dueDay >= todayDay) return null;
-
-            // নির্ধারিত তারিখ পেরিয়ে গেছে — কয়টি কিস্তি ওভারডিউ হয়েছে তা হিসাব
-            let overdueInst = 0;
-            if (typeKey === 'daily') {
-                overdueInst = Math.floor(todayDay - dueDay) + 1;
-            } else if (typeKey === 'weekly') {
-                overdueInst = Math.floor((todayDay - dueDay) / 7) + 1;
-            } else {
-                // মাসিক / মাসিক ইন্টারেস্ট
-                let mDiff = (Number(todayIso.slice(0, 4)) - Number(nextDueDate.slice(0, 4))) * 12 +
-                    (Number(todayIso.slice(5, 7)) - Number(nextDueDate.slice(5, 7)));
-                if (Number(todayIso.slice(8, 10)) >= Number(nextDueDate.slice(8, 10))) {
-                    mDiff += 1;
-                }
-                overdueInst = Math.max(1, mDiff);
-            }
-
-            // মোট কিস্তির সীমা থাকলে তার বেশি ওভারডিউ কিস্তি হবে না
-            const totalInstLimit = Number(rec.totalInstallments) || 0;
-            if (totalInstLimit > 0) {
-                const maxRemainingInst = Math.max(0, totalInstLimit - paidInst);
-                overdueInst = Math.min(overdueInst, maxRemainingInst);
-            }
-
-            if (overdueInst <= 0) return null;
-
-            let dueAmount = dueR2(overdueInst * inst);
-
-            // ঋণের ক্ষেত্রে অবশিষ্ট পাওনার বেশি বকেয়া দেখানো হবে না
-            if (kind === 'loan' && !rec.isInterestOnly && typeKey !== 'monthly_interest') {
-                const cap = Number(rec.totalPayable) || (totalInstLimit * inst);
-                if (cap > 0) {
-                    const remPayable = dueR2(Math.max(0, cap - paidAmt));
-                    dueAmount = Math.min(dueAmount, remPayable);
-                }
-            }
-
-            if (dueAmount <= 0) return null;
-
-            const accNo = kind === 'loan'
-                ? String(rec.loanAccountNumber || rec.id || '').trim()
-                : String(rec.savingsAccNumber || rec.id || '').trim();
-
-            return {
-                uid: `${kind}_${accNo}`,
-                kind,
-                accNo,
-                typeKey,
-                typeLabel: `${kind === 'loan' ? 'ঋণ' : 'সঞ্চয়'} (${DUE_TYPE_LABELS[typeKey] || typeKey})`,
-                installmentAmount: inst,
-                dueInst: overdueInst,
-                dueAmount,
-                nextDueDate
-            };
-        }
+        return {
+            uid: `${kind}_${accNo}`,
+            kind,
+            accNo,
+            typeKey,
+            typeLabel: `${kind === 'loan' ? 'ঋণ' : 'সঞ্চয়'} (${DUE_TYPE_LABELS[typeKey] || typeKey})`,
+            installmentAmount: sch.inst,
+            dueInst: info.overdueInstallments,
+            dueAmount: dueR2(info.overdue),
+            nextDueDate: info.nextDueDate || ''
+        };
+    } catch (e) {
+        console.error('Trans-4 due calculation error:', kind, rec, e);
+        return null;
+    }
+}
 
         async function dueLoadData() {
             const scope = dueScope();
@@ -13420,7 +13378,18 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                     <td style="${td} text-align:center;">${i + 1}</td>
                     <td style="${td} text-align:center; font-weight:bold; color:#1e3c72;">${dueEsc(r.memberAcc)}</td>
                     <td style="${td} font-weight:bold; white-space:nowrap;">${dueEsc(r.memberName)}</td>
-                    <td style="${td} text-align:center; white-space:nowrap;">${dueEsc(r.mobile)}</td>
+                    
+<td style="${td} text-align:center; white-space:nowrap;">
+    ${dueEsc(r.mobile)}
+    ${r.mobile && r.mobile !== '-'
+        ? `<a href="tel:${loanBanglaDigitsToEnglish(String(r.mobile)).replace(/[^0-9+]/g, '')}"
+             title="ফোন করুন"
+             style="display:inline-block; margin-left:5px; padding:3px 7px; background:#16a34a; color:#fff; border-radius:5px; text-decoration:none; font-size:11px; font-weight:bold;">
+             ☎ কল
+           </a>`
+        : ''}
+</td>
+
                     <td style="${td} white-space:nowrap;"><b>${dueEsc(r.ownerUserId)}</b> — ${dueEsc(r.ownerUserName)}</td>
                     <td style="${td} white-space:nowrap;"><span style="font-weight:bold; color:${r.kind === 'loan' ? '#b91c1c' : '#15803d'};">${dueEsc(r.typeLabel)}</span><br><span style="font-size:11px; color:#475569;">${dueEsc(r.accNo)}</span></td>
                     <td style="${td} text-align:right;">${dueMoney(r.installmentAmount)}</td>
@@ -13453,95 +13422,62 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             dueRenderSummaryAndTable();
         }
 
-        // নির্বাচিত বকেয়াগুলোর কালেকশন জমা দেওয়া
-        async function dueCollectSelected() {
-            if (isDueBusy) return;
-            const targets = dueRowsCache.filter(r => dueSelectedIds.has(r.uid));
-            if (targets.length === 0) {
-                alert('আগে লিস্ট থেকে অন্তত একটি বকেয়া হিসাব নির্বাচন করুন!');
-                return;
-            }
+// নির্বাচিত একটি বকেয়া হিসাব Trans-1 কালেকশন মডিউলে খুলবে
+async function dueCollectSelected() {
+    const targets = dueRowsCache.filter(r => dueSelectedIds.has(r.uid));
 
-            const totalAmt = dueR2(targets.reduce((s, r) => s + r.dueAmount, 0));
-            const ok = confirm(
-                `নির্বাচিত ${targets.length} টি বকেয়া হিসাবের কালেকশন জমা দেবেন?\n\n` +
-                `তারিখ: ${dueRunDate}\n` +
-                `মোট কালেকশন: ${dueTk(totalAmt)}`
-            );
-            if (!ok) return;
+    if (targets.length === 0) {
+        alert('আগে বকেয়া তালিকা থেকে একটি হিসাব নির্বাচন করুন!');
+        return;
+    }
 
-            isDueBusy = true;
-            const btn = document.getElementById('dueCollectBtn');
-            const orig = btn ? btn.innerText : 'নির্বাচিত কালেকশন জমা দিন';
-            if (btn) { btn.disabled = true; btn.innerText = 'জমা হচ্ছে...'; }
+    if (targets.length > 1) {
+        alert('একবারে একটি হিসাব নির্বাচন করুন। একটির কালেকশন শেষ করে পরের হিসাব নির্বাচন করতে পারবেন।');
+        return;
+    }
 
-            try {
-                const collector = getActiveSomitiUserInfo();
-                const nowIso = new Date().toISOString();
+    const item = targets[0];
 
-                for (const item of targets) {
-                    const colName = item.kind === 'loan' ? 'loan_accounts' : 'savings';
-                    await window.runTransaction(window.db, async (tx) => {
-                        const accRef = window.doc(window.db, colName, item.accNo);
-                        const snap = await tx.get(accRef);
-                        if (!snap.exists()) return;
-                        const data = snap.data() || {};
-                        const prevPaid = dueR2(data.paidAmount);
-                        const addAmt = item.dueAmount;
-                        const newPaid = dueR2(prevPaid + addAmt);
-                        const inst = Number(data.installmentAmount) || item.installmentAmount || 1;
-                        const newPaidInst = Math.floor(newPaid / inst + 1e-9);
+    const ok = confirm(
+        `নির্বাচিত হিসাবটি Trans-1 কালেকশন মডিউলে খুলবেন?\n\n` +
+        `সদস্য: ${item.memberName}\n` +
+        `হিসাব নম্বর: ${item.accNo}\n` +
+        `বকেয়া: ${dueTk(item.dueAmount)}`
+    );
 
-                        const upd = {
-                            paidAmount: newPaid,
-                            paidInstallments: newPaidInst,
-                            lastCollectionDate: dueRunDate,
-                            updatedAt: nowIso
-                        };
+    if (!ok) return;
 
-                        if (item.kind === 'loan' && !data.isInterestOnly && data.loanTypeKey !== 'monthly_interest') {
-                            const cap = Number(data.totalPayable) || ((Number(data.totalInstallments) || 0) * inst);
-                            if (cap > 0 && newPaid >= cap - 0.004) {
-                                upd.status = 'Closed';
-                                upd.closedDate = dueRunDate;
-                            }
-                        }
-                        tx.update(accRef, upd);
+    try {
+        // Trans-1 মডিউল লোড
+        await loadSubModuleContent('Trans-1', 'কালেকশন');
 
-                        const txnId = `DUE-${dueRunDate.replace(/-/g, '')}-${item.kind.toUpperCase()}-${item.accNo}-${Date.now().toString().slice(-4)}`;
-                        const txnRef = window.doc(window.db, "collection_transactions", txnId);
-                        tx.set(txnRef, {
-                            txnId,
-                            kind: item.kind,
-                            accountNumber: item.accNo,
-                            accountTypeKey: item.typeKey,
-                            memberAcc: item.memberAcc,
-                            memberName: item.memberName,
-                            branch: item.branch || collector.branch || '',
-                            date: dueRunDate,
-                            installmentAmount: item.installmentAmount,
-                            installmentsPaidCount: item.dueInst,
-                            extraAmount: 0,
-                            totalAmount: addAmt,
-                            collectedByUserId: collector.userId || '',
-                            collectedByUserName: collector.userName || '',
-                            source: 'Trans-4_DueList',
-                            createdAt: nowIso
-                        });
-                    });
-                    dueSelectedIds.delete(item.uid);
-                }
+        // পারমিশন না থাকলে Trans-1 লোড হবে না
+        const searchInput = document.getElementById('colSearchInput');
+        const groupSelect = document.getElementById('colGroupSelect');
 
-                alert(`নির্বাচিত ${targets.length} টি বকেয়ার মোট ${dueTk(totalAmt)} কালেকশন সফলভাবে জমা হয়েছে!`);
-                await dueRefresh();
-            } catch (e) {
-                console.error(e);
-                alert('কালেকশন জমা দিতে সমস্যা হয়েছে!\n' + ((e && e.message) || ''));
-            } finally {
-                isDueBusy = false;
-                if (btn) { btn.disabled = false; btn.innerText = orig; }
-            }
+        if (!searchInput || !groupSelect) {
+            alert('Trans-1 কালেকশন মডিউল খোলা যায়নি। আপনার Trans-1 পারমিশন আছে কি না যাচাই করুন।');
+            return;
         }
+
+        // ঋণ হলে loan, সঞ্চয় হলে savings গ্রুপ
+        groupSelect.value = item.kind === 'loan' ? 'loan' : 'savings';
+
+        if (typeof colFillTypeOptions === 'function') {
+            colFillTypeOptions();
+        }
+
+        // নির্দিষ্ট হিসাব নম্বর দিয়ে সার্চ
+        searchInput.value = item.accNo;
+
+        // Trans-1-এর নিজস্ব সার্চ চালানো
+        await colSearch();
+
+    } catch (e) {
+        console.error('Trans-1 navigation error:', e);
+        alert('কালেকশন মডিউল খুলতে সমস্যা হয়েছে: ' + (e.message || ''));
+    }
+}
 
         // ---------- বকেয়া লিস্ট প্রিন্ট ----------
         function duePrintList() {
@@ -13701,7 +13637,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                                 </select>
                             </div>
                             <button type="button" id="dueRefreshBtn" onclick="dueRefresh()" style="padding:10px 18px; background:#1e3c72; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">রিফ্রেশ</button>
-                            <button type="button" id="dueCollectBtn" onclick="dueCollectSelected()" style="padding:10px 20px; background:#16a34a; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">নির্বাচিত কালেকশন জমা দিন</button>
+                            <button type="button" id="dueCollectBtn" onclick="dueCollectSelected()" style="padding:10px 20px; background:#16a34a; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">নির্বাচিত হিসাব কালেকশনে নিন</button>
                             <button type="button" onclick="duePrintList()" style="padding:10px 20px; background:#7c3aed; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">লিস্ট প্রিন্ট</button>
                         </div>
                         <div style="margin-top:10px; font-size:12.5px; color:#1e3c72;">
