@@ -6227,11 +6227,29 @@ function crRenderLists(){
 @@ -6220,8 +6219,6 @@ <h5 style="margin: 0; color: #1e3c72; font-size: 15px;">ট্রানজ্য
           }catch(e){console.error(e);message.innerText='সার্চে সমস্যা হয়েছে: '+(e.message||'');}
         }
-        function crInputBlock(label,key,extra){
-          return '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:12px;margin-top:10px"><b>'+label+'</b>'+extra+'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px"><input id="crAmount_'+key+'" type="number" min="0" step=".01" placeholder="টাকার পরিমাণ" style="width:155px;max-width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="crAddItem(\\''+key+'\\')" style="padding:9px 17px;background:#15803d;color:white;border:0;border-radius:7px;font-weight:bold">ওকে / যোগ করুন</button><span style="margin-left:auto;font-size:13px">সাবটোটাল: ৳ <b id="crSubtotal_'+key+'">0.00</b></span></div><div id="crList_'+key+'" style="margin-top:8px"></div></div>';
-          return \`<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:12px;margin-top:10px"><b>\${label}</b>\${extra}<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px"><input id="crAmount_\${key}" type="number" min="0" step=".01" placeholder="টাকার পরিমাণ" style="width:155px;max-width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="crAddItem(&quot;\${key}&quot;)" style="padding:9px 17px;background:#15803d;color:white;border:0;border-radius:7px;font-weight:bold">ওকে / যোগ করুন</button><span style="margin-left:auto;font-size:13px">সাবটোটাল: ৳ <b id="crSubtotal_\${key}">0.00</b></span></div><div id="crList_\${key}" style="margin-top:8px"></div></div>\`;
-          return `<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:12px;margin-top:10px"><b>${label}</b>${extra}<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px"><input id="crAmount_${key}" type="number" min="0" step=".01" placeholder="টাকার পরিমাণ" style="width:155px;max-width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="crAddItem(&quot;${key}&quot;)" style="padding:9px 17px;background:#15803d;color:white;border:0;border-radius:7px;font-weight:bold">ওকে / যোগ করুন</button><span style="margin-left:auto;font-size:13px">সাবটোটাল: ৳ <b id="crSubtotal_${key}">0.00</b></span></div><div id="crList_${key}" style="margin-top:8px"></div></div>`;
-        }
+       
+function crInputBlock(label,key,extra){
+  return `
+    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:12px;margin-top:10px">
+      <b>${label}</b>
+      ${extra}
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px">
+        <input id="crAmount_${key}" type="number" min="0" step="0.01"
+          placeholder="টাকার পরিমাণ"
+          style="width:155px;max-width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px">
+        <button onclick="crAddItem('${key}')"
+          style="padding:9px 17px;background:#15803d;color:white;border:0;border-radius:7px;font-weight:bold">
+          ওকে / যোগ করুন
+        </button>
+        <span style="margin-left:auto;font-size:13px">
+          সাবটোটাল: ৳ <b id="crSubtotal_${key}">0.00</b>
+        </span>
+      </div>
+      <div id="crList_${key}" style="margin-top:8px"></div>
+    </div>
+  `;
+}
+
         async function renderCashReceiveUI(container){
           const u=getActiveSomitiUserInfo();let receiver={userId:u.userId,userName:u.userName,branch:u.branch,role:localStorage.getItem('loggedUserRole')||''};
           try{if(u.userId&&u.userId!=='admin'){const x=await window.getDoc(window.doc(window.db,'app_users',u.userId));if(x.exists())receiver=Object.assign(receiver,x.data()||{});}}catch(e){console.warn(e);}
