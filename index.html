@@ -6150,9 +6150,10 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
           const box=document.getElementById('crTargetUserCard');if(!box)return;
           if(!u){box.innerHTML='ইউজার আইডি দিয়ে সার্চ করলে তথ্য এখানে দেখা যাবে।';return;}
           const a=[['ইউজার আইডি',u.code||u.id],['নাম',u.name],['ব্রাঞ্চ',u.branch],['পদবী/রোল',u.designation||u.role],['মোবাইল',u.mobile||u.phone],['স্ট্যাটাস',u.status]];
-          box.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+a.map(x=>'<div><small>'+crEsc(x[0])+'</small><b style="display:block">'+crEsc(x[1]||'-')+'</b></div>').join('')+'</div>';
+            box.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+a.map(x=>'<div><small>'+crEsc(x[0])+'</small><b style="display:block">'+crEsc(x[1]||'-')+'</b></div>').join('')+'</div>';
         }
         async function crAutoFillUserCollections(user){
+          crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};
           const manualItems={admission:crItems.admission||[],insurance:crItems.insurance||[],other:crItems.other||[]};
           crItems={loan:[],savings:[],deposit:[],admission:manualItems.admission,insurance:manualItems.insurance,other:manualItems.other};
           const selectedDate=String(document.getElementById('crDate')?.value||'').trim();
