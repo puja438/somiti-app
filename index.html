@@ -6111,7 +6111,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 wrapperEl.style.display = 'none';
             }
         } 
-         // হিসাব ও রিপোর্ট: ক্যাশ গ্রহণ
+          // হিসাব ও রিপোর্ট: ক্যাশ গ্রহণ
         let cashReceiveTargetUser=null,cashReceiveReceiverProfile=null,cashReceiveBusy=false;
         let crLastReceiptData=null;
         function crPrintLastReceipt(){if(crLastReceiptData)crBuildReceipt(crLastReceiptData);}
@@ -6190,6 +6190,9 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         }
         async function crSearchUser(){
           const id=String(document.getElementById('crTargetUserId')?.value||'').trim();if(!id){alert('ইউজার আইডি লিখুন।');return;}
+          document.getElementById('crSearchMessage').innerText='সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
+          try{const snap=await window.getDoc(window.doc(window.db,'app_users',id));if(!snap.exists()){document.getElementById('crSearchMessage').innerText='ইউজার পাওয়া যায়নি।';return;}cashReceiveTargetUser=Object.assign({id:snap.id},snap.data()||{});crShowTarget(cashReceiveTargetUser);document.getElementById('crSearchMessage').innerText='ইউজার পাওয়া গেছে।';}
+          catch(e){console.error(e);document.getElementById('crSearchMessage').innerText='সার্চে সমস্যা হয়েছে।';}
           const message=document.getElementById('crSearchMessage');message.innerText='ইউজার ও তার হিসাব সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
           crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};crRenderLists();
           try{
