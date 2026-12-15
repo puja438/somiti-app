@@ -6265,13 +6265,12 @@ async function crAutoFillUserCollections(user){
     if(String(m.userId||'').trim()===userId)members.push(m);
   });
 
-  const memberByAcc=new Map();
+  const memberNos=new Set();
   members.forEach(m=>{
     const acc=String(m.accNumber||m.id||'').trim();
-    if(acc)memberByAcc.set(acc,m);
+    if(acc)memberNos.add(acc);
   });
 
-  const memberNos=new Set(memberByAcc.keys());
   if(!memberNos.size){
     crRenderLists();
     return {members:0,loans:0,savings:0,deposits:0};
@@ -6300,12 +6299,19 @@ async function crAutoFillUserCollections(user){
     if(!key)return;
 
     const typeKey=String(t.accountTypeKey||'').trim();
-    const typeLabel=String(t.accountTypeLabel||COL_TYPE_LABELS[typeKey]||typeText||'').trim();
-    const groupKey=key+'|'+acc+'|'+(typeKey||typeLabel||key);
+    const sourceLabel=String(t.accountTypeLabel||COL_TYPE_LABELS[typeKey]||typeText||'').trim();
+    let label=sourceLabel||({loan:'ঋণ',savings:'সঞ্চয়',deposit:'ডিপোজিট'}[key]);
+
+    if(key==='loan'&&!label.includes('ঋণ'))label+=' ঋণ';
+    if(key==='savings'&&!label.includes('সঞ্চয়')&&!label.includes('DPS'))label+=' সঞ্চয়';
+
+    // একাউন্ট/সদস্য নম্বর গ্রুপিং-এ রাখা হচ্ছে না:
+    // একই ধরন সব সদস্য ও সব একাউন্ট থেকে যোগ হয়ে একটিমাত্র মোট হবে।
+    const groupKey=key+'|'+(typeKey||label||key);
     const amount=Number(t.totalAmount??t.amount??0)||0;
 
     if(!grouped.has(groupKey)){
-      grouped.set(groupKey,{key,acc,typeKey,typeLabel,amount:0,count:0});
+      grouped.set(groupKey,{key,label,amount:0,count:0});
     }
 
     const row=grouped.get(groupKey);
@@ -6318,11 +6324,8 @@ async function crAutoFillUserCollections(user){
   grouped.forEach(row=>{
     if(row.amount<=0)return;
 
-    const label=row.typeLabel||({loan:'ঋণ',savings:'সঞ্চয়',deposit:'ডিপোজিট'}[row.key]);
-
     crItems[row.key].push({
-      type:label+' (হিসাব: '+row.acc+')',
-      description:row.acc,
+      type:row.label,
       amount:Math.round(row.amount*100)/100,
       source:'collection_transactions',
       sourceDate:selectedDate,
@@ -6343,7 +6346,6 @@ async function crAutoFillUserCollections(user){
     deposits:depositCount
   };
 }
-
 async function crReloadSelectedDate(){
   if(!cashReceiveTargetUser)return;
 
