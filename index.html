@@ -6152,11 +6152,54 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
           const a=[['ইউজার আইডি',u.code||u.id],['নাম',u.name],['ব্রাঞ্চ',u.branch],['পদবী/রোল',u.designation||u.role],['মোবাইল',u.mobile||u.phone],['স্ট্যাটাস',u.status]];
           box.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+a.map(x=>'<div><small>'+crEsc(x[0])+'</small><b style="display:block">'+crEsc(x[1]||'-')+'</b></div>').join('')+'</div>';
         }
+        async function crFetchAccountsForMembers(collectionName, accNumbers){
+          const out=[];const unique=[...new Set(accNumbers.map(x=>String(x||'').trim()).filter(Boolean))];
+          for(let i=0;i<unique.length;i+=30){
+            const chunk=unique.slice(i,i+30);
+            const snap=await window.getDocs(window.query(window.collection(window.db,collectionName),window.where('accNumber','in',chunk)));
+            snap.forEach(d=>out.push(Object.assign({id:d.id},d.data()||{})));
+          }
+          return out;
+        }
+        async function crAutoFillUserCollections(user){
+          crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};
+          const memberSnap=await window.getDocs(window.collection(window.db,'members'));
+          const members=[];memberSnap.forEach(d=>{const m=Object.assign({id:d.id},d.data()||{});if(String(m.userId||'').trim()===String(user.code||user.id||'').trim())members.push(m);});
+          const accNumbers=members.map(m=>String(m.accNumber||m.id||'').trim()).filter(Boolean);
+          if(!accNumbers.length){crRenderLists();return {members:0,loans:0,savings:0,deposits:0};}
+          const [loans,savings,deposits]=await Promise.all([
+            crFetchAccountsForMembers('loan_accounts',accNumbers),
+            crFetchAccountsForMembers('savings',accNumbers),
+            crFetchAccountsForMembers('deposits',accNumbers)
+          ]);
+          let loanCount=0,savingsCount=0,depositCount=0;
+          loans.filter(a=>(a.status||'Active')!=='Closed').forEach(a=>{
+            const schedule=colSchedule('loan',a);const due=colDueInfo(schedule,loanTodayLocalIso(),a.lastCollectionDate);
+            if(due.totalDue>0){const label=COL_TYPE_LABELS[schedule.typeKey]||a.loanType||'ঋণ';crItems.loan.push({type:label+' (হিসাব: '+(a.loanAccountNumber||a.id)+')',description:String(a.loanAccountNumber||a.id),amount:Math.round(due.totalDue*100)/100});loanCount++;}
+          });
+          savings.filter(a=>(a.status||'Active')!=='Closed').forEach(a=>{
+            const schedule=colSchedule('savings',a);const due=colDueInfo(schedule,loanTodayLocalIso(),a.lastCollectionDate);
+            if(due.totalDue>0){const label=COL_TYPE_LABELS[schedule.typeKey]||a.savingsType||'সঞ্চয়';crItems.savings.push({type:label+' (হিসাব: '+(a.savingsAccNumber||a.id)+')',description:String(a.savingsAccNumber||a.id),amount:Math.round(due.totalDue*100)/100});savingsCount++;}
+          });
+          deposits.filter(a=>(a.status||'Active')!=='Closed').forEach(a=>{
+            const amount=Number(a.amount)||0;
+            if(amount>0){crItems.deposit.push({type:'ডিপোজিট কালেকশন (হিসাব: '+(a.depositAccNumber||a.id)+')',description:String(a.depositAccNumber||a.id),amount:Math.round(amount*100)/100});depositCount++;}
+          });
+          crRenderLists();
+          return {members:members.length,loans:loanCount,savings:savingsCount,deposits:depositCount};
+        }
         async function crSearchUser(){
           const id=String(document.getElementById('crTargetUserId')?.value||'').trim();if(!id){alert('ইউজার আইডি লিখুন।');return;}
-          document.getElementById('crSearchMessage').innerText='সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
-          try{const snap=await window.getDoc(window.doc(window.db,'app_users',id));if(!snap.exists()){document.getElementById('crSearchMessage').innerText='ইউজার পাওয়া যায়নি।';return;}cashReceiveTargetUser=Object.assign({id:snap.id},snap.data()||{});crShowTarget(cashReceiveTargetUser);document.getElementById('crSearchMessage').innerText='ইউজার পাওয়া গেছে।';}
-          catch(e){console.error(e);document.getElementById('crSearchMessage').innerText='সার্চে সমস্যা হয়েছে।';}
+          const message=document.getElementById('crSearchMessage');message.innerText='ইউজার ও তার হিসাব সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
+          crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};crRenderLists();
+          try{
+            const snap=await window.getDoc(window.doc(window.db,'app_users',id));
+            if(!snap.exists()){message.innerText='ইউজার পাওয়া যায়নি।';return;}
+            cashReceiveTargetUser=Object.assign({id:snap.id},snap.data()||{});crShowTarget(cashReceiveTargetUser);
+            const counts=await crAutoFillUserCollections(cashReceiveTargetUser);
+            const totalItems=counts.loans+counts.savings+counts.deposits;
+            message.innerText='ইউজার পাওয়া গেছে। '+counts.members+' জন সদস্যের হিসাব দেখা হয়েছে। অটো যোগ: ঋণ '+counts.loans+'টি, সঞ্চয় '+counts.savings+'টি, ডিপোজিট '+counts.deposits+'টি। '+(totalItems?'প্রতিটি আইটেমের টাকা ও মোট নিচে বসানো হয়েছে।':'বর্তমানে কোনো বকেয়া ঋণ/সঞ্চয় বা ডিপোজিট ব্যালেন্স পাওয়া যায়নি।');
+          }catch(e){console.error(e);message.innerText='সার্চে সমস্যা হয়েছে: '+(e.message||'');}
         }
         function crInputBlock(label,key,extra){
           return '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:12px;margin-top:10px"><b>'+label+'</b>'+extra+'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px"><input id="crAmount_'+key+'" type="number" min="0" step=".01" placeholder="টাকার পরিমাণ" style="width:155px;max-width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="crAddItem(\\''+key+'\\')" style="padding:9px 17px;background:#15803d;color:white;border:0;border-radius:7px;font-weight:bold">ওকে / যোগ করুন</button><span style="margin-left:auto;font-size:13px">সাবটোটাল: ৳ <b id="crSubtotal_'+key+'">0.00</b></span></div><div id="crList_'+key+'" style="margin-top:8px"></div></div>';
