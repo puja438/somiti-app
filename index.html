@@ -6217,40 +6217,77 @@ function crRenderLists(){
           const box=document.getElementById('crTargetUserCard');if(!box)return;
           if(!u){box.innerHTML='ইউজার আইডি দিয়ে সার্চ করলে তথ্য এখানে দেখা যাবে।';return;}
           const a=[['ইউজার আইডি',u.code||u.id],['নাম',u.name],['ব্রাঞ্চ',u.branch],['পদবী/রোল',u.designation||u.role],['মোবাইল',u.mobile||u.phone],['স্ট্যাটাস',u.status]];
-             box.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+a.map(x=>'<div><small>'+crEsc(x[0])+'</small><b style="display:block">'+crEsc(x[1]||'-')+'</b></div>').join('')+'</div>';
+            box.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+a.map(x=>'<div><small>'+crEsc(x[0])+'</small><b style="display:block">'+crEsc(x[1]||'-')+'</b></div>').join('')+'</div>';
         }
         async function crAutoFillUserCollections(user){
-          crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};
           const manualItems={admission:crItems.admission||[],insurance:crItems.insurance||[],other:crItems.other||[]};
           crItems={loan:[],savings:[],deposit:[],admission:manualItems.admission,insurance:manualItems.insurance,other:manualItems.other};
           const selectedDate=String(document.getElementById('crDate')?.value||'').trim();
-@@ -6220,8 +6219,6 @@ <h5 style="margin: 0; color: #1e3c72; font-size: 15px;">ট্রানজ্য
+          if(!selectedDate){crRenderLists();return {members:0,loans:0,savings:0,deposits:0};}
+          const userId=String(user.code||user.id||'').trim();
+          const memberSnap=await window.getDocs(window.collection(window.db,'members'));
+          const members=[];memberSnap.forEach(d=>{const m=Object.assign({id:d.id},d.data()||{});if(String(m.userId||'').trim()===userId)members.push(m);});
+          const memberByAcc=new Map();
+          members.forEach(m=>{const acc=String(m.accNumber||m.id||'').trim();if(acc)memberByAcc.set(acc,m);});
+          const memberNos=new Set(memberByAcc.keys());
+          if(!memberNos.size){crRenderLists();return {members:0,loans:0,savings:0,deposits:0};}
+          const txSnap=await window.getDocs(window.collection(window.db,'collection_transactions'));
+          const grouped=new Map();
+          txSnap.forEach(d=>{
+            const t=Object.assign({id:d.id},d.data()||{});
+            if(String(t.date||'').slice(0,10)!==selectedDate)return;
+            const memberAcc=String(t.memberAcc||'').trim();
+            const accountNo=String(t.accountNumber||'').trim();
+            const acc=memberNos.has(memberAcc)?memberAcc:(memberNos.has(accountNo)?accountNo:'');
+            if(!acc)return;
+            const rawKind=String(t.kind||'').toLowerCase();
+            const typeText=String(t.collectionType||'').trim();
+            let key='';
+            if(rawKind==='loan'||typeText==='ঋণ')key='loan';
+            else if(rawKind==='savings'||['সঞ্চয়','সেভিংস','DPS'].includes(typeText))key='savings';
+            else if(rawKind==='deposit'||typeText==='ডিপোজিট'||typeText==='ডিপোজিট কালেকশন')key='deposit';
+            if(!key)return;
+            const typeKey=String(t.accountTypeKey||'').trim();
+            const typeLabel=String(t.accountTypeLabel||COL_TYPE_LABELS[typeKey]||typeText||'').trim();
+            const groupKey=key+'|'+acc+'|'+(typeKey||typeLabel||key);
+            const amount=Number(t.totalAmount??t.amount??0)||0;
+            if(!grouped.has(groupKey))grouped.set(groupKey,{key,acc,typeKey,typeLabel,amount:0,count:0});
+            const row=grouped.get(groupKey);row.amount+=amount;row.count++;
+          });
+          let loanCount=0,savingsCount=0,depositCount=0;
+          grouped.forEach(row=>{
+            if(row.amount<=0)return;
+            const label=row.typeLabel||({loan:'ঋণ',savings:'সঞ্চয়',deposit:'ডিপোজিট'}[row.key]);
+            crItems[row.key].push({type:label+' (হিসাব: '+row.acc+')',description:row.acc,amount:Math.round(row.amount*100)/100,source:'collection_transactions',sourceDate:selectedDate,sourceCount:row.count});
+            if(row.key==='loan')loanCount++;else if(row.key==='savings')savingsCount++;else if(row.key==='deposit')depositCount++;
+          });
+          crRenderLists();
+          return {members:members.length,loans:loanCount,savings:savingsCount,deposits:depositCount};
+        }
+        async function crReloadSelectedDate(){
+          if(!cashReceiveTargetUser)return;
+          const message=document.getElementById('crSearchMessage');
+          if(message)message.innerText='নির্বাচিত তারিখের কালেকশন খোঁজা হচ্ছে...';
+          try{
+            const counts=await crAutoFillUserCollections(cashReceiveTargetUser);
+            const totalItems=counts.loans+counts.savings+counts.deposits;
+            if(message)message.innerText='তারিখ '+document.getElementById('crDate').value+' অনুযায়ী কালেকশন: ঋণ '+counts.loans+'টি, সঞ্চয় '+counts.savings+'টি, ডিপোজিট '+counts.deposits+'টি। '+(totalItems?'ট্রানজেকশন থেকে স্বয়ংক্রিয়ভাবে যোগ হয়েছে।':'এই তারিখে কোনো কালেকশন পাওয়া যায়নি।');
+          }catch(e){console.error(e);if(message)message.innerText='তারিখ অনুযায়ী কালেকশন আনতে সমস্যা হয়েছে: '+(e.message||'');}
+        }
+        async function crSearchUser(){
+          const id=String(document.getElementById('crTargetUserId')?.value||'').trim();if(!id){alert('ইউজার আইডি লিখুন।');return;}
+          const message=document.getElementById('crSearchMessage');message.innerText='ইউজার ও তারিখের কালেকশন সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
+          crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};crRenderLists();
+          try{
+            const snap=await window.getDoc(window.doc(window.db,'app_users',id));
+            if(!snap.exists()){message.innerText='ইউজার পাওয়া যায়নি।';return;}
+            cashReceiveTargetUser=Object.assign({id:snap.id},snap.data()||{});crShowTarget(cashReceiveTargetUser);
+            await crReloadSelectedDate();
           }catch(e){console.error(e);message.innerText='সার্চে সমস্যা হয়েছে: '+(e.message||'');}
         }
-       
-
-function crInputBlock(label,key,extra){
-  return `
-    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:12px;margin-top:10px">
-      <b>${label}</b>
-      ${extra}
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px">
-        <input id="crAmount_${key}" type="number" min="0" step="0.01"
-          placeholder="টাকার পরিমাণ"
-          style="width:155px;max-width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px">
-        <button onclick="crAddItem('${key}')"
-          style="padding:9px 17px;background:#15803d;color:white;border:0;border-radius:7px;font-weight:bold">
-          ওকে / যোগ করুন
-        </button>
-        <span style="margin-left:auto;font-size:13px">
-          সাবটোটাল: ৳ <b id="crSubtotal_${key}">0.00</b>
-        </span>
-      </div>
-      <div id="crList_${key}" style="margin-top:8px"></div>
-    </div>
-  `;
-}
-
+        function crInputBlock(label,key,extra){
+          return `<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:12px;margin-top:10px"><b>${label}</b>${extra}<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px"><input id="crAmount_${key}" type="number" min="0" step=".01" placeholder="টাকার পরিমাণ" style="width:155px;max-width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="crAddItem(&quot;${key}&quot;)" style="padding:9px 17px;background:#15803d;color:white;border:0;border-radius:7px;font-weight:bold">ওকে / যোগ করুন</button><span style="margin-left:auto;font-size:13px">সাবটোটাল: ৳ <b id="crSubtotal_${key}">0.00</b></span></div><div id="crList_${key}" style="margin-top:8px"></div></div>`;
+        }
         async function renderCashReceiveUI(container){
           const u=getActiveSomitiUserInfo();let receiver={userId:u.userId,userName:u.userName,branch:u.branch,role:localStorage.getItem('loggedUserRole')||''};
           try{if(u.userId&&u.userId!=='admin'){const x=await window.getDoc(window.doc(window.db,'app_users',u.userId));if(x.exists())receiver=Object.assign(receiver,x.data()||{});}}catch(e){console.warn(e);}
