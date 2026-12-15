@@ -12252,61 +12252,49 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             win.document.write(html);
             win.document.close();
         }
-     // =========================================================================
+             // =========================================================================
         // লেনদেন: কালেকশন শিট (Trans-3) — দৈনিক ও সাপ্তাহিক শিট (Legal Landscape)
-        // নির্ভরতা: Loan-1 (loanTodayLocalIso, loanBanglaDigitsToEnglish, loanFormatMoney,
-        //           loanFormatDateDisplay, loanAddMonthsToIso)
-        // ডাটা: members, savings, loan_accounts, collection_transactions, savings_refunds
+        // নির্ভরতা: Loan-1 এর কোড (loanTodayLocalIso, loanBanglaDigitsToEnglish)
+        // ডাটা: members, savings, loan_accounts, collection_transactions (Trans-1), savings_refunds (Trans-2)
         // =========================================================================
-        let csMembers = new Map();
-        let csSavings = [];
-        let csLoans = [];
-        let csMonthTxns = [];
-        let csMonthRefunds = [];
-        let csMonthStr = '';
+        let csMembers = new Map();   // ইউজারের আন্ডারের সদস্য
+        let csSavAll = [];           // সদস্যদের সব সেভিং/ডিপিএস হিসাব (বন্ধ হওয়াগুলোসহ)
+        let csLoanAll = [];          // সদস্যদের সব বিতরণকৃত ঋণ (পরিশোধিতসহ)
+        let csTxns = [];             // নির্বাচিত মাসের শুরু থেকে এখন পর্যন্ত আদায়
+        let csRefunds = [];          // সঞ্চয় ফেরতের তালিকা
+        let csMonth = '';            // নির্বাচিত মাস (YYYY-MM)
+        let csLoaded = false;
         let isCsBusy = false;
-
+ 
         const CS_ALL_BRANCH_RE = /^\s*(সব|সকল)\s*ব্রাঞ্চ\s*$|^\s*all\s*branch(es)?\s*$/i;
-        const CS_SHEET_LABELS = {
-            daily: 'দৈনিক কালেকশন শিট',
-            weekly: 'সাপ্তাহিক কালেকশন শিট'
-        };
-        const CS_SHORT_SAV_LABELS = {
-            daily: 'দৈ: সঞ্চয়',
-            weekly: 'সা: সঞ্চয়',
-            monthly: 'মা: সঞ্চয়'
-        };
+        const CS_SHEET_LABELS = { daily: 'দৈনিক কালেকশন শিট', weekly: 'সাপ্তাহিক কালেকশন শিট' };
+        const CS_MONTHS_BN = ['জানুয়ারি', 'ফেব্রুয়ারি', 'মার্চ', 'এপ্রিল', 'মে', 'জুন', 'জুলাই', 'আগস্ট', 'সেপ্টেম্বর', 'অক্টোবর', 'নভেম্বর', 'ডিসেম্বর'];
         const CS_WEEKDAYS_BN = ['রবিবার', 'সোমবার', 'মঙ্গলবার', 'বুধবার', 'বৃহস্পতিবার', 'শুক্রবার', 'শনিবার'];
-        const CS_BN_MONTHS = {
-            'জানুয়ারি': '01', 'জানুয়ারি': '01', 'january': '01', 'jan': '01',
-            'ফেব্রুয়ারি': '02', 'ফেব্রুয়ারি': '02', 'february': '02', 'feb': '02',
-            'মার্চ': '03', 'march': '03', 'mar': '03',
-            'এপ্রিল': '04', 'april': '04', 'apr': '04',
-            'মে': '05', 'may': '05',
-            'জুন': '06', 'june': '06', 'jun': '06',
-            'জুলাই': '07', 'july': '07', 'jul': '07',
-            'আগস্ট': '08', 'august': '08', 'aug': '08',
-            'সেপ্টেম্বর': '09', 'september': '09', 'sep': '09', 'sept': '09',
-            'অক্টোবর': '10', 'october': '10', 'oct': '10',
-            'নভেম্বর': '11', 'november': '11', 'nov': '11',
-            'ডিসেম্বর': '12', 'december': '12', 'dec': '12'
-        };
-
+        // সাপ্তাহিক শিটের বার বাছাইয়ের ক্রম (শনিবার থেকে শুরু)
+        const CS_WEEKDAY_ORDER = [6, 0, 1, 2, 3, 4, 5];
+ 
         function csEsc(v) {
             return String(v === undefined || v === null ? '' : v)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
                 .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
-
+ 
         function csR2(n) {
             return Math.round((Number(n) || 0) * 100) / 100;
         }
-
-        function csMoney(n) {
-            const val = Number(n) || 0;
-            return val === 0 ? '0' : val.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+ 
+        // শিটে টাকা: শূন্য হলে ফাঁকা (আলাদা করে চাইলে showZero)
+        function csMoney(n, showZero) {
+            const v = Number(n) || 0;
+            if (v === 0) return showZero ? '0' : '';
+            return v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
         }
-
+ 
+        function csBn(str) {
+            const map = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+            return String(str).replace(/\d/g, d => map[Number(d)]);
+        }
+ 
         function csScope() {
             const u = getActiveSomitiUserInfo();
             const branch = String(u.branch || '').trim();
@@ -12317,107 +12305,69 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 branch: branch
             };
         }
-
+ 
+        // ---------- মাস ও তারিখ ----------
+        function csTodayIso() {
+            return loanTodayLocalIso();
+        }
+ 
+        function csTodayYm() {
+            return csTodayIso().slice(0, 7);
+        }
+ 
+        function csMonthBounds(ym) {
+            const [y, m] = String(ym).split('-').map(Number);
+            const days = new Date(y, m, 0).getDate();
+            return { start: `${ym}-01`, end: `${ym}-${String(days).padStart(2, '0')}`, days: days };
+        }
+ 
+        function csMonthLabel(ym) {
+            const [y, m] = String(ym).split('-').map(Number);
+            return `${CS_MONTHS_BN[m - 1]} ${csBn(y)}`;
+        }
+ 
+        function csListMonths(fromYm, toYm) {
+            const out = [];
+            let [y, m] = fromYm.split('-').map(Number);
+            const [ty, tm] = toYm.split('-').map(Number);
+            while ((y < ty || (y === ty && m <= tm)) && out.length < 60) {
+                out.push(`${y}-${String(m).padStart(2, '0')}`);
+                m++;
+                if (m > 12) { m = 1; y++; }
+            }
+            return out;
+        }
+ 
+        // মাস শেষের দিন পার হয়ে গেলে (রাত ১২টার পর) শিট ক্লোজ
+        function csIsMonthClosed(ym) {
+            return csTodayIso() > csMonthBounds(ym).end;
+        }
+ 
+        function csWeekdayOf(iso) {
+            if (!iso) return -1;
+            return new Date(iso + 'T00:00:00').getDay();
+        }
+ 
+        // ---------- হিসাবের ধরন ----------
         function csSavTypeKey(rec) {
             if (rec.savingsTypeKey) return rec.savingsTypeKey;
             const map = { 'দৈনিক': 'daily', 'সাপ্তাহিক': 'weekly', 'মাসিক': 'monthly' };
-            return map[rec.savingsType] || '';
+            return map[rec.savingsType] || 'monthly';
         }
-
+ 
         function csLoanTypeKey(rec) {
             if (rec.isInterestOnly || rec.loanTypeKey === 'monthly_interest') return 'monthly_interest';
             return rec.loanTypeKey || 'daily';
         }
-
-        // মাস ইনপুট (YYYY-MM অথবা বাংলা/ইংরেজি মাস ও বছর) থেকে YYYY-MM বের করা
-        function csParseMonthInput(rawVal, fallbackYm) {
-            const s = loanBanglaDigitsToEnglish(String(rawVal || '').trim());
-            if (!s) return fallbackYm;
-            const ymMatch = s.match(/\b(20\d{2}|19\d{2})[-/](\d{1,2})\b/);
-            if (ymMatch) {
-                const mm = Math.min(12, Math.max(1, parseInt(ymMatch[2], 10)));
-                return `${ymMatch[1]}-${String(mm).padStart(2, '0')}`;
-            }
-            const lower = s.toLowerCase();
-            let foundMonth = '';
-            Object.keys(CS_BN_MONTHS).forEach(k => {
-                if (!foundMonth && lower.includes(k.toLowerCase())) foundMonth = CS_BN_MONTHS[k];
-            });
-            const yearMatch = s.match(/\b(20\d{2}|19\d{2})\b/);
-            const yr = yearMatch ? yearMatch[1] : String(fallbackYm || loanTodayLocalIso().slice(0, 7)).slice(0, 4);
-            if (foundMonth) return `${yr}-${foundMonth}`;
-            if (/^\d{4}-\d{2}$/.test(s)) return s;
-            return fallbackYm;
+ 
+        // দৈনিক / সাপ্তাহিক শিটের হিসাব; মাসিক ধরনের হিসাব (মাসিক সঞ্চয়, মাসিক ঋণ, মাসিক ইন্টারেস্ট) সদস্যের সাথে যায়
+        function csClassOf(typeKey) {
+            if (typeKey === 'daily') return 'daily';
+            if (typeKey === 'weekly') return 'weekly';
+            return 'monthly';
         }
-
-        function csDaysInMonth(ym) {
-            const [y, m] = String(ym || '').split('-').map(Number);
-            if (!y || !m) return 30;
-            return new Date(y, m, 0).getDate();
-        }
-
-        function csMonthBounds(ym) {
-            const days = csDaysInMonth(ym);
-            return {
-                start: `${ym}-01`,
-                end: `${ym}-${String(days).padStart(2, '0')}`,
-                days: days
-            };
-        }
-
-        // মাস শেষ হয়েছে কি না (মাসের শেষ দিন পার হওয়ার পরই মোট ও স্থিতির চূড়ান্ত হিসাব হবে)
-        function csIsMonthClosed(ym) {
-            const todayIso = loanTodayLocalIso();
-            const bounds = csMonthBounds(ym);
-            return todayIso > bounds.end;
-        }
-
-        function csBuildDateColumns(ym, sheetType, weekdayFilter) {
-            const { days } = csMonthBounds(ym);
-            const cols = [];
-
-            if (sheetType === 'daily') {
-                for (let d = 1; d <= days; d++) {
-                    const dd = String(d).padStart(2, '0');
-                    const iso = `${ym}-${dd}`;
-                    cols.push({ key: iso, label: dd, sub: '', iso });
-                }
-                return cols;
-            }
-
-            // সাপ্তাহিক শিট: সব বার অথবা নির্দিষ্ট ১টি বার (৪–৫টি তারিখ)
-            const targetDay = weekdayFilter === '' ? -1 : Number(weekdayFilter);
-            if (targetDay >= 0) {
-                for (let d = 1; d <= days; d++) {
-                    const dd = String(d).padStart(2, '0');
-                    const iso = `${ym}-${dd}`;
-                    const wd = new Date(iso + 'T00:00:00').getDay();
-                    if (wd === targetDay) {
-                        cols.push({
-                            key: iso,
-                            label: `${dd}-${ym.slice(5, 7)}`,
-                            sub: CS_WEEKDAYS_BN[wd],
-                            iso
-                        });
-                    }
-                }
-            } else {
-                const weekCount = Math.ceil(days / 7);
-                for (let w = 1; w <= weekCount; w++) {
-                    const startD = (w - 1) * 7 + 1;
-                    const endD = Math.min(w * 7, days);
-                    cols.push({
-                        key: `W${w}`,
-                        label: `সপ্তাহ-${w}`,
-                        sub: `${String(startD).padStart(2, '0')}–${String(endD).padStart(2, '0')}`,
-                        startIso: `${ym}-${String(startD).padStart(2, '0')}`,
-                        endIso: `${ym}-${String(endD).padStart(2, '0')}`
-                    });
-                }
-            }
-            return cols;
-        }
-
+ 
+        // ---------- ডাটা আনা ----------
         async function csFetchByAccList(colName, accList, scope) {
             const out = [];
             const accSet = new Set(accList);
@@ -12425,9 +12375,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
                 const snap = await window.getDocs(window.collection(window.db, colName));
                 snap.forEach(d => {
                     const data = d.data() || {};
-                    if (scope.isAll || accSet.has(String(data.accNumber || '').trim())) {
-                        out.push(Object.assign({ id: d.id }, data));
-                    }
+                    if (scope.isAll || accSet.has(String(data.accNumber || '').trim())) out.push(Object.assign({ id: d.id }, data));
                 });
                 return out;
             }
@@ -12441,517 +12389,499 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             }
             return out;
         }
-
-        async function csFetchMonthRecords(colName, dateField, startIso, endIso) {
-            const out = [];
+ 
+        // নির্বাচিত মাসের শুরু থেকে এখন পর্যন্ত আদায় (মাসের শুরুর স্থিতি বের করতে পরের মাসগুলোও লাগে)
+        async function csFetchTxns(scope, fromYm, memberSet) {
+            const startIso = `${fromYm}-01`;
+            const toYm = csTodayYm() > fromYm ? csTodayYm() : fromYm;
+            const out = new Map();
+            const add = d => out.set(d.id, Object.assign({ id: d.id }, d.data()));
+ 
             if (window.query && window.where) {
-                const snap = await window.getDocs(window.query(
-                    window.collection(window.db, colName),
-                    window.where(dateField, ">=", startIso),
-                    window.where(dateField, "<=", endIso)
-                ));
-                snap.forEach(d => out.push(Object.assign({ id: d.id }, d.data())));
+                for (const ym of csListMonths(fromYm, toYm)) {
+                    const cons = [window.where('ym', '==', ym)];
+                    if (!scope.isAll) cons.push(window.where('memberOwnerUserId', '==', scope.userId));
+                    const snap = await window.getDocs(window.query(window.collection(window.db, "collection_transactions"), ...cons));
+                    snap.forEach(add);
+                }
+                // 'ym' ফিল্ড ছাড়া পুরোনো আদায়ের জন্য (কিছু না পেলে): ইউজারের সদস্যদের সব আদায় এনে তারিখ দিয়ে ছাঁটা
+                if (out.size === 0 && !scope.isAll) {
+                    const snap = await window.getDocs(window.query(
+                        window.collection(window.db, "collection_transactions"),
+                        window.where('memberOwnerUserId', '==', scope.userId)
+                    ));
+                    snap.forEach(add);
+                }
+            } else {
+                const snap = await window.getDocs(window.collection(window.db, "collection_transactions"));
+                snap.forEach(add);
+            }
+            return Array.from(out.values()).filter(t =>
+                String(t.date || '') >= startIso && memberSet.has(String(t.memberAcc || '').trim()));
+        }
+ 
+        async function csFetchRefunds(savingsNos, scope) {
+            const out = [];
+            const noSet = new Set(savingsNos);
+            if (savingsNos.length === 0) return out;
+            if (scope.isAll || !(window.query && window.where)) {
+                const snap = await window.getDocs(window.collection(window.db, "savings_refunds"));
+                snap.forEach(d => {
+                    const data = d.data() || {};
+                    if (noSet.has(String(data.savingsAccNumber || '').trim())) out.push(Object.assign({ id: d.id }, data));
+                });
                 return out;
             }
-            const snap = await window.getDocs(window.collection(window.db, colName));
-            snap.forEach(d => {
-                const data = d.data() || {};
-                const dt = String(data[dateField] || '');
-                if (dt >= startIso && dt <= endIso) out.push(Object.assign({ id: d.id }, data));
-            });
+            for (let i = 0; i < savingsNos.length; i += 30) {
+                const chunk = savingsNos.slice(i, i + 30);
+                const snap = await window.getDocs(window.query(
+                    window.collection(window.db, "savings_refunds"),
+                    window.where("savingsAccNumber", "in", chunk)
+                ));
+                snap.forEach(d => out.push(Object.assign({ id: d.id }, d.data())));
+            }
             return out;
         }
-
+ 
         async function csLoadData() {
             const scope = csScope();
-            const fallbackYm = loanTodayLocalIso().slice(0, 7);
-            const rawSearch = document.getElementById('csMonthSearch')?.value || '';
-            const pickerVal = document.getElementById('csMonthInput')?.value || fallbackYm;
-            const ym = rawSearch.trim() ? csParseMonthInput(rawSearch, pickerVal) : pickerVal;
-
-            csMonthStr = ym;
-            const pickerEl = document.getElementById('csMonthInput');
-            if (pickerEl && pickerEl.value !== ym) pickerEl.value = ym;
-
-            const bounds = csMonthBounds(ym);
+            const yEl = document.getElementById('csYearSelect');
+            const mEl = document.getElementById('csMonthSelect');
+            const ym = `${(yEl && yEl.value) || csTodayYm().slice(0, 4)}-${(mEl && mEl.value) || csTodayYm().slice(5, 7)}`;
+            csMonth = ym;
+ 
             const allMembers = await refreshSomitiMembersCache(false);
             const map = new Map();
-
             (allMembers || []).forEach(m => {
                 const acc = String(m.accNumber || m.id || '').trim();
                 if (!acc) return;
-                if ((m.status || 'Active') === 'Inactive') return;
                 if (scope.isAll || String(m.userId || '').trim() === scope.userId) {
                     const mem = m.member || {};
-                    map.set(acc, {
-                        accNumber: acc,
-                        name: mem.name || m.name || '-',
-                        mobile: mem.mobile || m.mobile || '',
-                        userId: String(m.userId || '').trim(),
-                        branch: m.branch || ''
-                    });
+                    map.set(acc, { accNumber: acc, name: mem.name || m.name || '-', userId: String(m.userId || '').trim() });
                 }
             });
             csMembers = map;
-
+ 
             const accList = Array.from(map.keys());
             if (accList.length === 0) {
-                csSavings = []; csLoans = [];
-                csMonthTxns = []; csMonthRefunds = [];
+                csSavAll = []; csLoanAll = []; csTxns = []; csRefunds = [];
+                csLoaded = true;
                 return;
             }
-
-            const [sav, lon, txns, refs] = await Promise.all([
+ 
+            const [sav, lon, txns] = await Promise.all([
                 csFetchByAccList('savings', accList, scope),
                 csFetchByAccList('loan_accounts', accList, scope),
-                csFetchMonthRecords('collection_transactions', 'date', bounds.start, bounds.end),
-                csFetchMonthRecords('savings_refunds', 'refundDate', bounds.start, bounds.end)
+                csFetchTxns(scope, ym, map)
             ]);
-
-            csSavings = sav.filter(r => (r.status || 'Active') !== 'Closed');
-            csLoans = lon.filter(r => (r.status || 'Active') !== 'Closed');
-            csMonthTxns = txns.filter(t => map.has(String(t.memberAcc || '').trim()));
-            csMonthRefunds = refs.filter(r => map.has(String(r.memberAcc || '').trim()));
+            csSavAll = sav;
+            csLoanAll = lon;
+            csTxns = txns;
+            csRefunds = await csFetchRefunds(sav.map(s => String(s.savingsAccNumber || s.id || '').trim()), scope);
+            csLoaded = true;
         }
-
-        function csFillCells(txns, dateCols, sheetType, weekdayFilter) {
-            const cells = {};
-            dateCols.forEach(c => { cells[c.key] = 0; });
-            let total = 0;
-
-            txns.forEach(t => {
-                const amt = Number(t.totalAmount) || 0;
-                total = csR2(total + amt);
-                const tDate = String(t.date || '');
-                if (sheetType === 'daily') {
-                    if (cells[tDate] !== undefined) cells[tDate] = csR2(cells[tDate] + amt);
-                } else {
-                    if (weekdayFilter !== '') {
-                        if (cells[tDate] !== undefined) cells[tDate] = csR2(cells[tDate] + amt);
-                    } else {
-                        const targetCol = dateCols.find(c => tDate >= c.startIso && tDate <= c.endIso);
-                        if (targetCol) cells[targetCol.key] = csR2(cells[targetCol.key] + amt);
+ 
+        // ---------- তারিখের কলাম ----------
+        // দৈনিক শিট: মাসের প্রতিটি দিন।  সাপ্তাহিক শিট: নির্দিষ্ট বারের তারিখগুলো, অথবা সব বার হলে সপ্তাহ-১ থেকে ৫
+        function csBuildDateColumns(ym, sheetType, weekday) {
+            const { days } = csMonthBounds(ym);
+            const cols = [];
+            if (sheetType === 'daily') {
+                for (let d = 1; d <= days; d++) {
+                    const dd = String(d).padStart(2, '0');
+                    cols.push({ key: `${ym}-${dd}`, label: csBn(dd), sub: '', type: 'day' });
+                }
+                return cols;
+            }
+            if (weekday !== '') {
+                const target = Number(weekday);
+                for (let d = 1; d <= days; d++) {
+                    const dd = String(d).padStart(2, '0');
+                    const iso = `${ym}-${dd}`;
+                    if (csWeekdayOf(iso) === target) {
+                        cols.push({ key: iso, label: `${csBn(dd)}-${csBn(ym.slice(5, 7))}`, sub: CS_WEEKDAYS_BN[target], type: 'day' });
                     }
                 }
-            });
-
-            return { cells, total };
+                // নির্দিষ্ট বারের শিটে অন্য দিনে হওয়া আদায়ও যেন হারিয়ে না যায়
+                cols.push({ key: '__other', label: 'অন্য দিনে', sub: 'আদায়', type: 'other' });
+                return cols;
+            }
+            const weeks = Math.ceil(days / 7);
+            for (let w = 1; w <= weeks; w++) {
+                const s = (w - 1) * 7 + 1;
+                const e = Math.min(w * 7, days);
+                cols.push({ key: `W${w}`, label: `সপ্তাহ-${csBn(w)}`, sub: `${csBn(String(s).padStart(2, '0'))}–${csBn(String(e).padStart(2, '0'))}`, type: 'week', from: s, to: e });
+            }
+            return cols;
         }
-
-        // সদস্যভিত্তিক গ্রুপ:
-        // - দৈনিক শিট: ঋণ + দৈনিক সঞ্চয় + মাসিক সঞ্চয়
-        // - সাপ্তাহিক শিট: ঋণ + সাপ্তাহিক সঞ্চয় + মাসিক সঞ্চয়
-        // পূর্বের স্থিতি অপরিবর্তিত থাকে; কালেকশন জমলে তাৎক্ষণিক বিয়োগ হয় না,
-        // মাস শেষ হওয়ার পর মোট আদায় ও সঞ্চয় ফেরত যোগ-বিয়োগ হয়ে স্থিতি বের হয়।
-        function csBuildMemberGroups() {
+ 
+        function csColKeyForDate(dateIso, dateCols, sheetType, weekday) {
+            if (sheetType === 'daily') return dateCols.some(c => c.key === dateIso) ? dateIso : null;
+            if (weekday !== '') return dateCols.some(c => c.key === dateIso) ? dateIso : '__other';
+            const day = parseInt(String(dateIso).slice(8, 10), 10);
+            const col = dateCols.find(c => c.type === 'week' && day >= c.from && day <= c.to);
+            return col ? col.key : null;
+        }
+ 
+        // ---------- হিসাব: মাসের শুরুর স্থিতি, আদায়, ফেরত, মাস শেষের স্থিতি ----------
+        // সঞ্চয়: স্থিতি = মোট জমা - ফেরত নেওয়া জমা
+        //   মাসের শুরুর স্থিতি = এখনকার স্থিতি - (এই মাস থেকে এখন পর্যন্ত জমা) + (এই মাস থেকে এখন পর্যন্ত ফেরত)
+        //   মাস শেষের স্থিতি = শুরুর স্থিতি + এই মাসের জমা - এই মাসের ফেরত
+        // ঋণ: স্থিতি = সার্ভিস চার্জসহ বাকি (মাসিক ইন্টারেস্ট ঋণে মূল টাকা)
+        //   মাসের শুরুর স্থিতি = এখনকার বাকি + (এই মাস থেকে এখন পর্যন্ত আদায়)
+        //   মাস শেষের স্থিতি = শুরুর স্থিতি - এই মাসের আদায়
+        // তাই এক মাসের শেষ স্থিতিই পরের মাসের শুরুর (পূর্বের) স্থিতি হয়।
+        function csIndexData() {
+            const txnsByAcc = new Map();
+            csTxns.forEach(t => {
+                const k = String(t.accountNumber || '').trim();
+                if (!txnsByAcc.has(k)) txnsByAcc.set(k, []);
+                txnsByAcc.get(k).push(t);
+            });
+            const refundsByAcc = new Map();
+            csRefunds.forEach(r => {
+                const k = String(r.savingsAccNumber || '').trim();
+                if (!refundsByAcc.has(k)) refundsByAcc.set(k, []);
+                refundsByAcc.get(k).push(r);
+            });
+            return { txnsByAcc, refundsByAcc };
+        }
+ 
+        function csInMonth(dateIso, b) {
+            const d = String(dateIso || '');
+            return d >= b.start && d <= b.end;
+        }
+ 
+        function csSavingsAccount(s, b, idx) {
+            const no = String(s.savingsAccNumber || s.id || '').trim();
+            const opened = String(s.date || '');
+            if (opened && opened > b.end) return null;                                   // মাসের পরে খোলা
+            if ((s.status || 'Active') === 'Closed' && String(s.closedDate || '') < b.start && s.closedDate) return null; // আগেই বন্ধ
+ 
+            const refs = idx.refundsByAcc.get(no) || [];
+            const wTotal = csR2(refs.reduce((a, r) => a + (Number(r.withdrawAmount !== undefined ? r.withdrawAmount : r.principalAmount) || 0), 0));
+            const nowBalance = csR2((Number(s.paidAmount) || 0) - wTotal);
+            const tx = (idx.txnsByAcc.get(no) || []).filter(t => t.kind === 'savings');
+            const depSince = csR2(tx.reduce((a, t) => a + (Number(t.totalAmount) || 0), 0));
+            const monthTx = tx.filter(t => csInMonth(t.date, b));
+            const depMonth = csR2(monthTx.reduce((a, t) => a + (Number(t.totalAmount) || 0), 0));
+            const refSince = csR2(refs.filter(r => String(r.refundDate || '') >= b.start).reduce((a, r) => a + (Number(r.withdrawAmount !== undefined ? r.withdrawAmount : r.principalAmount) || 0), 0));
+            const refMonth = csR2(refs.filter(r => csInMonth(r.refundDate, b)).reduce((a, r) => a + (Number(r.withdrawAmount !== undefined ? r.withdrawAmount : r.principalAmount) || 0), 0));
+ 
+            const opening = Math.max(0, csR2(nowBalance - depSince + refSince));
+            const closing = Math.max(0, csR2(opening + depMonth - refMonth));
+            const typeKey = csSavTypeKey(s);
+            const labels = { daily: 'দৈ: সঞ্চয়', weekly: 'সা: সঞ্চয়', monthly: 'মা: সঞ্চয়' };
+            return {
+                kind: 'savings', typeKey, cls: csClassOf(typeKey), accNo: no, memberAcc: String(s.accNumber || '').trim(),
+                label: labels[typeKey] || 'সঞ্চয়', startIso: s.date || '',
+                opening, monthTx, collected: depMonth, refund: refMonth, closing
+            };
+        }
+ 
+        function csLoanAccount(l, b, idx) {
+            const no = String(l.loanAccountNumber || l.id || '').trim();
+            const disb = String(l.disbursementDate || '');
+            if (disb && disb > b.end) return null;                                       // মাসের পরে বিতরণ
+            if ((l.status || 'Active') === 'Closed' && l.closedDate && String(l.closedDate) < b.start) return null; // আগেই পরিশোধিত
+ 
+            const interestOnly = !!(l.isInterestOnly || l.loanTypeKey === 'monthly_interest');
+            const cap = interestOnly ? (Number(l.loanAmount) || 0)
+                : (Number(l.totalPayable) || ((Number(l.totalInstallments) || 0) * (Number(l.installmentAmount) || 0)));
+            const paid = Number(l.paidAmount) || 0;
+            const tx = (idx.txnsByAcc.get(no) || []).filter(t => t.kind === 'loan');
+            const paySince = csR2(tx.reduce((a, t) => a + (Number(t.totalAmount) || 0), 0));
+            const monthTx = tx.filter(t => csInMonth(t.date, b));
+            const payMonth = csR2(monthTx.reduce((a, t) => a + (Number(t.totalAmount) || 0), 0));
+ 
+            const opening = interestOnly ? cap : Math.max(0, csR2((cap - paid) + paySince));
+            const closing = interestOnly ? cap : Math.max(0, csR2(opening - payMonth));
+            const typeKey = csLoanTypeKey(l);
+            const labels = { daily: 'ঋণ', weekly: 'ঋণ', monthly: 'ঋণ (মাসিক)', monthly_interest: 'ঋণ (ইন্টারেস্ট)' };
+            const isNew = !!disb && csInMonth(disb, b);
+            return {
+                kind: 'loan', typeKey, cls: csClassOf(typeKey), accNo: no, memberAcc: String(l.accNumber || '').trim(),
+                label: (labels[typeKey] || 'ঋণ') + (isNew ? ' (নতুন)' : ''), startIso: l.disbursementDate || '',
+                opening, monthTx, collected: payMonth, refund: 0, closing
+            };
+        }
+ 
+        // ---------- শিটের মডেল (সদস্যভিত্তিক সারি) ----------
+        function csBuildModel() {
             const sheetType = document.getElementById('csSheetType')?.value || 'daily';
-            const weekdayFilter = document.getElementById('csWeekdaySelect')?.value ?? '';
-            const ym = csMonthStr || loanTodayLocalIso().slice(0, 7);
-            const dateCols = csBuildDateColumns(ym, sheetType, weekdayFilter);
+            const weekday = sheetType === 'weekly' ? (document.getElementById('csWeekdaySelect')?.value ?? '') : '';
+            const ym = csMonth || csTodayYm();
+            const b = csMonthBounds(ym);
             const monthClosed = csIsMonthClosed(ym);
-
+            const dateCols = csBuildDateColumns(ym, sheetType, weekday);
+            const idx = csIndexData();
+ 
+            // সদস্যভিত্তিক সব হিসাব
+            const byMember = new Map();
+            const push = (acc, row) => {
+                if (!row) return;
+                if (!byMember.has(acc)) byMember.set(acc, []);
+                byMember.get(acc).push(row);
+            };
+            csLoanAll.forEach(l => push(String(l.accNumber || '').trim(), csLoanAccount(l, b, idx)));
+            csSavAll.forEach(s => push(String(s.accNumber || '').trim(), csSavingsAccount(s, b, idx)));
+ 
             const groups = [];
-            csMembers.forEach((mem, acc) => {
-                const mSavAll = csSavings.filter(r => String(r.accNumber || '').trim() === acc);
-                const mLonAll = csLoans.filter(r => String(r.accNumber || '').trim() === acc);
-
-                let mSav = [];
-                let mLon = [];
-
-                if (sheetType === 'daily') {
-                    mSav = mSavAll.filter(r => {
-                        const k = csSavTypeKey(r);
-                        return k === 'daily' || k === 'monthly';
-                    });
-                    mLon = mLonAll.filter(r => csLoanTypeKey(r) === 'daily');
-                } else {
-                    mSav = mSavAll.filter(r => {
-                        const k = csSavTypeKey(r);
-                        return k === 'weekly' || k === 'monthly';
-                    });
-                    mLon = mLonAll.filter(r => csLoanTypeKey(r) === 'weekly');
+            byMember.forEach((rows, acc) => {
+                const mem = csMembers.get(acc);
+                if (!mem) return;
+                const hasDaily = rows.some(r => r.cls === 'daily');
+                const hasWeekly = rows.some(r => r.cls === 'weekly');
+                // শুধু মাসিক হিসাব থাকলে সদস্য সাপ্তাহিক শিটে যায়
+                const inSheet = sheetType === 'daily' ? hasDaily : (hasWeekly || (!hasDaily && !hasWeekly));
+                if (!inSheet) return;
+ 
+                if (sheetType === 'weekly' && weekday !== '') {
+                    const target = Number(weekday);
+                    const okDay = rows.some(r => r.cls === 'weekly' && csWeekdayOf(r.startIso) === target);
+                    if (!okDay) return;
                 }
-
-                if (mSav.length === 0 && mLon.length === 0) return;
-
-                if (sheetType === 'weekly' && weekdayFilter !== '') {
-                    const targetWd = Number(weekdayFilter);
-                    const matchesDay = [...mSav, ...mLon].some(rec => {
-                        const startIso = rec.disbursementDate || rec.date || '';
-                        if (!startIso) return false;
-                        return new Date(startIso + 'T00:00:00').getDay() === targetWd;
-                    });
-                    if (!matchesDay) return;
-                }
-
-                const subRows = [];
-
-                // ১) চলমান ঋণ
-                mLon.forEach(l => {
-                    const loanNo = String(l.loanAccountNumber || l.id || '').trim();
-                    const isIntOnly = !!(l.isInterestOnly || l.loanTypeKey === 'monthly_interest');
-                    const cap = isIntOnly
-                        ? (Number(l.loanAmount) || 0)
-                        : (Number(l.totalPayable) || ((Number(l.totalInstallments) || 0) * (Number(l.installmentAmount) || 0)));
-                    const rawBal = isIntOnly
-                        ? (Number(l.loanAmount) || 0)
-                        : csR2(Math.max(0, cap - (Number(l.paidAmount) || 0)));
-
-                    const txns = csMonthTxns.filter(t =>
-                        t.kind === 'loan' &&
-                        String(t.accountNumber || '').trim() === loanNo
-                    );
-                    const { cells, total } = csFillCells(txns, dateCols, sheetType, weekdayFilter);
-
-                    // মাসের মাঝে আদায় জমলেও পূর্বের স্থিতি অপরিবর্তিত থাকে
-                    const prevBalance = monthClosed
-                        ? (isIntOnly ? rawBal : csR2(rawBal + total))
-                        : rawBal;
-                    const monthEndBalance = monthClosed
-                        ? (isIntOnly ? rawBal : rawBal)
-                        : null;
-
-                    subRows.push({
-                        kind: 'loan',
-                        label: 'ঋণ',
-                        prevBalance,
-                        cells,
-                        monthCollected: monthClosed ? total : null,
-                        monthRefund: null,
-                        closingBalance: monthEndBalance
+ 
+                const shown = rows
+                    .filter(r => r.cls === sheetType || r.cls === 'monthly')
+                    .sort((a, b2) => (a.kind === b2.kind ? 0 : (a.kind === 'loan' ? -1 : 1)) || String(a.accNo).localeCompare(String(b2.accNo), 'en', { numeric: true }));
+ 
+                shown.forEach(r => {
+                    r.cells = {};
+                    dateCols.forEach(c => { r.cells[c.key] = 0; });
+                    r.monthTx.forEach(t => {
+                        const key = csColKeyForDate(t.date, dateCols, sheetType, weekday);
+                        if (key && r.cells[key] !== undefined) r.cells[key] = csR2(r.cells[key] + (Number(t.totalAmount) || 0));
                     });
                 });
-
-                // ২) সঞ্চয় হিসাব (দৈনিক সঞ্চয় / সাপ্তাহিক সঞ্চয় / মাসিক সঞ্চয়)
-                mSav.forEach(s => {
-                    const savNo = String(s.savingsAccNumber || s.id || '').trim();
-                    const rawSavBal = csR2(Number(s.paidAmount) || 0);
-
-                    const txns = csMonthTxns.filter(t =>
-                        t.kind === 'savings' &&
-                        String(t.accountNumber || '').trim() === savNo
-                    );
-                    const { cells, total } = csFillCells(txns, dateCols, sheetType, weekdayFilter);
-
-                    const refundAmt = csR2(
-                        csMonthRefunds
-                            .filter(r => String(r.savingsAccNumber || '').trim() === savNo)
-                            .reduce((sum, r) => sum + (Number(r.totalRefund) || 0), 0)
-                    );
-
-                    const rType = csSavTypeKey(s);
-                    const savLabel = CS_SHORT_SAV_LABELS[rType] || s.savingsType || 'সঞ্চয়';
-
-                    // মাসের মাঝে আদায় বা ফেরত হলেও পূর্বের স্থিতি তাৎক্ষণিক বদলাবে না;
-                    // মাস শেষ হওয়ার পর মোট আদায় যোগ ও সঞ্চয় ফেরত বিয়োগ হয়ে স্থিতি বের হবে
-                    const prevBalance = monthClosed
-                        ? csR2(Math.max(0, rawSavBal - total + refundAmt))
-                        : rawSavBal;
-                    const monthEndBalance = monthClosed
-                        ? csR2(Math.max(0, prevBalance + total - refundAmt))
-                        : null;
-
-                    subRows.push({
-                        kind: 'savings',
-                        label: savLabel,
-                        prevBalance,
-                        cells,
-                        monthCollected: monthClosed ? total : null,
-                        monthRefund: monthClosed ? refundAmt : null,
-                        closingBalance: monthEndBalance
-                    });
-                });
-
-                if (subRows.length > 0) {
-                    groups.push({
-                        accNumber: acc,
-                        name: mem.name,
-                        subRows
-                    });
-                }
+                groups.push({ accNumber: acc, name: mem.name, rows: shown });
             });
-
-            groups.sort((a, b) => a.accNumber.localeCompare(b.accNumber, 'en', { numeric: true }));
-            return { dateCols, groups, monthClosed };
+            groups.sort((a, b2) => a.accNumber.localeCompare(b2.accNumber, 'en', { numeric: true }));
+ 
+            // নিচের মোট
+            const tot = {
+                loan: { prev: 0, cols: {}, collected: 0, closing: 0 },
+                sav: { prev: 0, cols: {}, collected: 0, refund: 0, closing: 0 }
+            };
+            dateCols.forEach(c => { tot.loan.cols[c.key] = 0; tot.sav.cols[c.key] = 0; });
+            groups.forEach(g => g.rows.forEach(r => {
+                const t = r.kind === 'loan' ? tot.loan : tot.sav;
+                t.prev = csR2(t.prev + r.opening);
+                dateCols.forEach(c => { t.cols[c.key] = csR2(t.cols[c.key] + (r.cells[c.key] || 0)); });
+                t.collected = csR2(t.collected + r.collected);
+                t.closing = csR2(t.closing + r.closing);
+                if (r.kind === 'savings') t.refund = csR2(t.refund + r.refund);
+            }));
+ 
+            return { sheetType, weekday, ym, monthClosed, dateCols, groups, tot };
         }
-
+ 
+        // ---------- টেবিলের HTML (স্ক্রিন ও প্রিন্টে একই) ----------
+        function csTableCss(model, printMode) {
+            const daily = model.sheetType === 'daily';
+            const fs = printMode ? (daily ? '9.5px' : '11px') : '12.5px';
+            const pad = printMode ? (daily ? '3px 2px' : '5px 3px') : '5px 5px';
+            return `
+                .cst { border-collapse: collapse; ${printMode ? 'table-layout: fixed; width: 100%;' : 'width: max-content;'} font-size: ${fs}; }
+                .cst th, .cst td { border: 1px solid ${printMode ? '#334155' : '#94a3b8'}; padding: ${pad}; vertical-align: middle; ${printMode ? 'word-wrap: break-word;' : ''} }
+                .cst th { background: #e2e8f0; color: #0f172a; text-align: center; font-weight: bold; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+                .cst .c { text-align: center; }
+                .cst .r { text-align: right; padding-right: 4px; }
+                .cst .l { text-align: left; padding-left: 4px; }
+                .cst .b { font-weight: bold; }
+                .cst .d { height: ${printMode ? (daily ? '26px' : '30px') : '28px'}; text-align: center; }
+                .cst .d.has { ${printMode ? '' : 'background: #f0fdf4; color: #15803d;'} font-weight: bold; }
+                .cst .loan { color: ${printMode ? '#0f172a' : '#b91c1c'}; }
+                .cst tfoot td { background: #f1f5f9; font-weight: bold; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+                .cst tbody.grp { page-break-inside: avoid; break-inside: avoid; }
+                .cst thead { display: table-header-group; }
+                .cst small { font-size: 0.8em; font-weight: normal; }
+            `;
+        }
+ 
+        function csColgroupHtml(model, printMode) {
+            const n = model.dateCols.length;
+            if (!printMode) {
+                const dw = model.sheetType === 'daily' ? 36 : 92;
+                return `<colgroup><col style="width:30px"><col style="width:62px"><col style="width:130px"><col style="width:96px"><col style="width:76px">` +
+                    model.dateCols.map(() => `<col style="width:${dw}px">`).join('') +
+                    `<col style="width:76px"><col style="width:66px"><col style="width:80px"></colgroup>`;
+            }
+            const fixed = { sl: 24, acc: 54, name: 98, type: 66, prev: 58, tot: 58, ref: 54, close: 62 };
+            const fixedSum = fixed.sl + fixed.acc + fixed.name + fixed.type + fixed.prev + fixed.tot + fixed.ref + fixed.close;
+            const avail = 1280;     // লিগাল ল্যান্ডস্কেপের ব্যবহারযোগ্য প্রস্থ (পিক্সেল)
+            const dw = Math.max(26, Math.floor((avail - fixedSum) / Math.max(1, n)));
+            return `<colgroup><col style="width:${fixed.sl}px"><col style="width:${fixed.acc}px"><col style="width:${fixed.name}px"><col style="width:${fixed.type}px"><col style="width:${fixed.prev}px">` +
+                model.dateCols.map(() => `<col style="width:${dw}px">`).join('') +
+                `<col style="width:${fixed.tot}px"><col style="width:${fixed.ref}px"><col style="width:${fixed.close}px"></colgroup>`;
+        }
+ 
+        function csTableHtml(model, printMode) {
+            const { dateCols, groups, monthClosed, tot, sheetType } = model;
+            const daily = sheetType === 'daily';
+            const head = `
+                <thead>
+                    <tr>
+                        <th rowspan="2">ক্র<br>নং</th>
+                        <th colspan="2">সদস্যের তথ্য</th>
+                        <th colspan="2">হিসাব ও পূর্বের স্থিতি</th>
+                        <th colspan="${dateCols.length}">${daily ? 'তারিখ অনুযায়ী আদায়' : 'তারিখ / সপ্তাহ অনুযায়ী আদায়'}</th>
+                        <th rowspan="2">মোট<br>আদায়</th>
+                        <th rowspan="2">সঞ্চয়<br>ফেরত</th>
+                        <th rowspan="2">স্থিতি<br><small>(মাস শেষে)</small></th>
+                    </tr>
+                    <tr>
+                        <th>অ্যাকাউন্ট<br>নং</th>
+                        <th>সদস্যের নাম</th>
+                        <th>ধরন</th>
+                        <th>পূর্বের<br>স্থিতি</th>
+                        ${dateCols.map(c => `<th>${csEsc(c.label)}${c.sub ? `<br><small>${csEsc(c.sub)}</small>` : ''}</th>`).join('')}
+                    </tr>
+                </thead>`;
+ 
+            let body = '';
+            groups.forEach((g, i) => {
+                const span = g.rows.length;
+                body += `<tbody class="grp">`;
+                g.rows.forEach((r, ri) => {
+                    body += `<tr>`;
+                    if (ri === 0) {
+                        body += `<td rowspan="${span}" class="c b">${csBn(i + 1)}</td>
+                                 <td rowspan="${span}" class="c b">${csEsc(g.accNumber)}</td>
+                                 <td rowspan="${span}" class="l b">${csEsc(g.name)}</td>`;
+                    }
+                    body += `<td class="l b ${r.kind === 'loan' ? 'loan' : ''}">${csEsc(r.label)}<br><small>${csEsc(r.accNo)}</small></td>
+                             <td class="r b">${csMoney(r.opening, true)}</td>`;
+                    dateCols.forEach(c => {
+                        const v = r.cells[c.key] || 0;
+                        body += `<td class="d ${v > 0 ? 'has' : ''}">${v > 0 ? csMoney(v) : ''}</td>`;
+                    });
+                    body += `<td class="r b">${monthClosed ? csMoney(r.collected) : ''}</td>
+                             <td class="r">${monthClosed && r.kind === 'savings' ? csMoney(r.refund) : ''}</td>
+                             <td class="r b">${monthClosed ? csMoney(r.closing, true) : ''}</td>
+                    </tr>`;
+                });
+                body += `</tbody>`;
+            });
+ 
+            const grand = {};
+            dateCols.forEach(c => { grand[c.key] = csR2(tot.loan.cols[c.key] + tot.sav.cols[c.key]); });
+            const footRow = (label, t, isSav, colsObj) => `
+                <tr>
+                    <td colspan="4" class="r">${label}</td>
+                    <td class="r">${csMoney(t ? t.prev : '', true)}</td>
+                    ${dateCols.map(c => `<td class="c">${csMoney(colsObj[c.key])}</td>`).join('')}
+                    <td class="r">${monthClosed && t ? csMoney(t.collected, true) : ''}</td>
+                    <td class="r">${monthClosed && t && isSav ? csMoney(t.refund, true) : ''}</td>
+                    <td class="r">${monthClosed && t ? csMoney(t.closing, true) : ''}</td>
+                </tr>`;
+            const foot = `
+                <tfoot>
+                    ${footRow('ঋণ — মোট', tot.loan, false, tot.loan.cols)}
+                    ${footRow('সঞ্চয় — মোট', tot.sav, true, tot.sav.cols)}
+                    <tr>
+                        <td colspan="5" class="r">সর্বমোট আদায়</td>
+                        ${dateCols.map(c => `<td class="c">${csMoney(grand[c.key])}</td>`).join('')}
+                        <td class="r">${monthClosed ? csMoney(csR2(tot.loan.collected + tot.sav.collected), true) : ''}</td>
+                        <td class="r">${monthClosed ? csMoney(tot.sav.refund, true) : ''}</td>
+                        <td></td>
+                    </tr>
+                </tfoot>`;
+ 
+            return `<table class="cst">${csColgroupHtml(model, printMode)}${head}${body}${foot}</table>`;
+        }
+ 
+        // ---------- স্ক্রিন ----------
         function csOnTypeChange() {
             const type = document.getElementById('csSheetType')?.value || 'daily';
-            const wdWrap = document.getElementById('csWeekdayWrap');
-            if (wdWrap) wdWrap.style.display = type === 'weekly' ? 'block' : 'none';
+            const wd = document.getElementById('csWeekdayWrap');
+            if (wd) wd.style.display = type === 'weekly' ? 'block' : 'none';
             csRenderTable();
         }
-
+ 
         function csRenderTable() {
             const wrap = document.getElementById('csTableWrap');
             const badge = document.getElementById('csCountBadge');
+            const status = document.getElementById('csStatusBar');
             if (!wrap) return;
-
-            const { dateCols, groups, monthClosed } = csBuildMemberGroups();
-            const sheetType = document.getElementById('csSheetType')?.value || 'daily';
-            if (badge) {
-                badge.innerText = `মাস: ${csMonthStr} | সদস্য: ${groups.length} জন | ${monthClosed ? 'মাস সমাপ্ত (মোট ও স্থিতি গণনা সম্পন্ন)' : 'মাস চলমান (পূর্বের স্থিতি অপরিবর্তিত; যোগ-বিয়োগ মাস শেষে)'}`;
+            if (!csLoaded) { wrap.innerHTML = ''; return; }
+ 
+            const model = csBuildModel();
+            const title = CS_SHEET_LABELS[model.sheetType] +
+                (model.weekday !== '' ? ` — ${CS_WEEKDAYS_BN[Number(model.weekday)]}` : '') + ` — ${csMonthLabel(model.ym)}`;
+ 
+            if (badge) badge.innerText = `${title} | সদস্য: ${model.groups.length} জন`;
+            if (status) {
+                status.style.background = model.monthClosed ? '#f0fdf4' : '#fffbeb';
+                status.style.borderColor = model.monthClosed ? '#bbf7d0' : '#fde68a';
+                status.style.color = model.monthClosed ? '#166534' : '#92400e';
+                status.innerText = model.monthClosed
+                    ? 'মাস শেষ হয়েছে (শিট ক্লোজ): মোট আদায়, সঞ্চয় ফেরত ও স্থিতি হিসাব হয়ে গেছে। এই স্থিতিই পরের মাসের পূর্বের স্থিতি।'
+                    : 'মাস চলমান: পূর্বের স্থিতি অপরিবর্তিত থাকে এবং আদায় করলে তারিখের ঘরে নিজে থেকে বসে। মোট আদায়, সঞ্চয় ফেরত ও স্থিতি মাসের শেষ দিনের রাত ১২টার পর হিসাব হবে।';
             }
-
-            if (groups.length === 0) {
-                wrap.innerHTML = `<div style="padding:24px; text-align:center; color:#64748b; font-weight:bold;">নির্বাচিত ধরন ও মাসে আপনার আন্ডারে কোনো সদস্য পাওয়া যায়নি।</div>`;
+ 
+            if (model.groups.length === 0) {
+                wrap.innerHTML = `<div style="padding:24px; text-align:center; color:#64748b; font-weight:bold;">এই শিটে দেখানোর মতো কোনো সদস্য বা হিসাব নেই।</div>`;
                 return;
             }
-
-            const isDaily = sheetType === 'daily';
-            const thStyle = 'border:1px solid #94a3b8; background:#e3f2fd; color:#1e3c72; padding:6px 4px; text-align:center; white-space:nowrap;';
-            const tdStyle = 'border:1px solid #cbd5e1; padding:5px 5px; vertical-align:middle;';
-
-            let thead = `<tr>
-                <th rowspan="2" style="${thStyle}">ক্র নং</th>
-                <th colspan="2" style="${thStyle}">সদস্যের তথ্য</th>
-                <th colspan="2" style="${thStyle}">হিসাব ও পূর্বের স্থিতি</th>
-                <th colspan="${dateCols.length}" style="${thStyle}">${isDaily ? 'তারিখ অনুযায়ী আদায়' : 'তাং / বার অনুযায়ী আদায়'}</th>
-                <th rowspan="2" style="${thStyle}">মোট<br>আদায়</th>
-                <th rowspan="2" style="${thStyle}">সঞ্চয়<br>ফেরত</th>
-                <th rowspan="2" style="${thStyle}">স্থিতি<br>(মাস শেষে)</th>
-            </tr>
-            <tr>
-                <th style="${thStyle}">এ্যকাউন্ট নাম্বার</th>
-                <th style="${thStyle}">সদস্যের নাম</th>
-                <th style="${thStyle}">ধরন</th>
-                <th style="${thStyle}">পূর্বের স্থিতি</th>`;
-
-            dateCols.forEach(c => {
-                thead += `<th style="${thStyle} min-width:${isDaily ? '34px' : '82px'};">${csEsc(c.label)}${c.sub ? `<br><span style="font-size:10px; font-weight:normal;">${csEsc(c.sub)}</span>` : ''}</th>`;
-            });
-            thead += `</tr>`;
-
-            let tbody = '';
-            groups.forEach((g, idx) => {
-                const span = g.subRows.length;
-                g.subRows.forEach((sr, rIdx) => {
-                    tbody += `<tr>`;
-                    if (rIdx === 0) {
-                        tbody += `<td rowspan="${span}" style="${tdStyle} text-align:center; font-weight:bold;">${idx + 1}</td>
-                            <td rowspan="${span}" style="${tdStyle} text-align:center; font-weight:bold;">${csEsc(g.accNumber)}</td>
-                            <td rowspan="${span}" style="${tdStyle} font-weight:bold; white-space:nowrap;">${csEsc(g.name)}</td>`;
-                    }
-                    const isLoan = sr.kind === 'loan';
-                    tbody += `<td style="${tdStyle} font-weight:bold; white-space:nowrap; color:${isLoan ? '#b91c1c' : '#1e3c72'};">${csEsc(sr.label)}</td>
-                        <td style="${tdStyle} text-align:right; font-weight:bold; color:${isLoan ? '#b91c1c' : '#15803d'};">${csMoney(sr.prevBalance)}</td>`;
-
-                    dateCols.forEach(c => {
-                        const val = sr.cells[c.key] || 0;
-                        tbody += `<td style="${tdStyle} text-align:center; height:28px; ${val > 0 ? 'background:#f0fdf4; color:#15803d; font-weight:bold;' : ''}">${val > 0 ? csMoney(val) : ''}</td>`;
-                    });
-
-                    tbody += `<td style="${tdStyle} text-align:right; font-weight:bold;">${monthClosed && sr.monthCollected > 0 ? csMoney(sr.monthCollected) : ''}</td>
-                        <td style="${tdStyle} text-align:right; color:#b91c1c;">${monthClosed && !isLoan && sr.monthRefund > 0 ? csMoney(sr.monthRefund) : ''}</td>
-                        <td style="${tdStyle} text-align:right; font-weight:bold;">${monthClosed && sr.closingBalance !== null ? csMoney(sr.closingBalance) : ''}</td>
-                    </tr>`;
-                });
-            });
-
-            wrap.innerHTML = `
-                <div style="overflow-x:auto; width:100%; border:1px solid #cbd5e1; border-radius:8px;">
-                    <table style="width:100%; border-collapse:collapse; font-size:12.5px;">
-                        <thead>${thead}</thead>
-                        <tbody>${tbody}</tbody>
-                    </table>
-                </div>`;
+            wrap.innerHTML = `<style>${csTableCss(model, false)}</style><div style="overflow-x:auto; width:100%; border:1px solid #cbd5e1; border-radius:8px;">${csTableHtml(model, false)}</div>`;
         }
-
+ 
         async function csRefresh() {
             if (isCsBusy) return;
             isCsBusy = true;
             const btn = document.getElementById('csRefreshBtn');
-            const orig = btn ? btn.innerText : 'সার্চ / লোড';
+            const orig = btn ? btn.innerText : 'লোড / রিফ্রেশ';
             if (btn) { btn.disabled = true; btn.innerText = 'লোড হচ্ছে...'; }
             try {
                 await csLoadData();
                 csRenderTable();
             } catch (e) {
                 console.error(e);
-                alert('কালেকশন শিট লোড করতে সমস্যা হয়েছে!\n' + ((e && e.message) || ''));
+                alert('কালেকশন শিট লোড করতে সমস্যা হয়েছে!\n' + ((e && e.code) || '') + ' ' + ((e && e.message) || ''));
             } finally {
                 isCsBusy = false;
                 if (btn) { btn.disabled = false; btn.innerText = orig; }
             }
         }
-
-        // ---------- লিগাল ল্যান্ডস্কেপ পেজে বড় ঘরসহ প্রিন্ট ----------
+ 
+        // ---------- প্রিন্ট: লিগাল ল্যান্ডস্কেপ ----------
         function csPrintSheet() {
-            const { dateCols, groups, monthClosed } = csBuildMemberGroups();
-            if (groups.length === 0) {
-                alert('প্রিন্ট করার মতো কোনো তথ্য নেই!');
-                return;
-            }
+            if (!csLoaded) { alert('আগে শিট লোড করুন!'); return; }
+            const model = csBuildModel();
+            if (model.groups.length === 0) { alert('প্রিন্ট করার মতো কোনো তথ্য নেই!'); return; }
             const scope = csScope();
-            const sheetType = document.getElementById('csSheetType')?.value || 'daily';
-            const sheetTitle = CS_SHEET_LABELS[sheetType] || 'কালেকশন শিট';
-            const weekdayVal = document.getElementById('csWeekdaySelect')?.value ?? '';
-            const weekdayText = (sheetType === 'weekly' && weekdayVal !== '') ? ` — ${CS_WEEKDAYS_BN[Number(weekdayVal)]}` : '';
-            const ym = csMonthStr || loanTodayLocalIso().slice(0, 7);
-            const isDaily = sheetType === 'daily';
+            const title = CS_SHEET_LABELS[model.sheetType] + (model.weekday !== '' ? ` — ${CS_WEEKDAYS_BN[Number(model.weekday)]}` : '');
             const nowStr = new Date().toLocaleString('en-GB');
-
-            let thead = `<tr>
-                <th rowspan="2" class="col-sl">ক্র<br>নং</th>
-                <th colspan="2">সদস্যের তথ্য</th>
-                <th colspan="2">হিসাব ও পূর্বের স্থিতি</th>
-                <th colspan="${dateCols.length}">${isDaily ? 'তারিখ অনুযায়ী আদায়' : 'তাং / বার অনুযায়ী আদায়'}</th>
-                <th rowspan="2" class="col-sum">মোট<br>আদায়</th>
-                <th rowspan="2" class="col-sum">সঞ্চয়<br>ফেরত</th>
-                <th rowspan="2" class="col-sum">স্থিতি</th>
-            </tr>
-            <tr>
-                <th class="col-acc">এ্যকাউন্ট<br>নাম্বার</th>
-                <th class="col-name">সদস্যের নাম</th>
-                <th class="col-type">ধরন</th>
-                <th class="col-bal">পূর্বের<br>স্থিতি</th>`;
-
-            dateCols.forEach(c => {
-                thead += `<th class="${isDaily ? 'col-date-daily' : 'col-date-wide'}">${csEsc(c.label)}${c.sub ? `<br><span style="font-size:9px; font-weight:normal;">${csEsc(c.sub)}</span>` : ''}</th>`;
-            });
-            thead += `</tr>`;
-
-            let tbody = '';
-            groups.forEach((g, idx) => {
-                const span = g.subRows.length;
-                g.subRows.forEach((sr, rIdx) => {
-                    tbody += `<tr>`;
-                    if (rIdx === 0) {
-                        tbody += `<td rowspan="${span}" class="col-sl">${idx + 1}</td>
-                            <td rowspan="${span}" class="col-acc">${csEsc(g.accNumber)}</td>
-                            <td rowspan="${span}" class="col-name">${csEsc(g.name)}</td>`;
-                    }
-                    const isLoan = sr.kind === 'loan';
-                    tbody += `<td class="col-type">${csEsc(sr.label)}</td>
-                        <td class="col-bal">${csMoney(sr.prevBalance)}</td>`;
-
-                    dateCols.forEach(c => {
-                        const val = sr.cells[c.key] || 0;
-                        tbody += `<td class="${isDaily ? 'col-date-daily' : 'col-date-wide'}">${val > 0 ? csMoney(val) : ''}</td>`;
-                    });
-
-                    tbody += `<td class="col-sum">${monthClosed && sr.monthCollected > 0 ? csMoney(sr.monthCollected) : ''}</td>
-                        <td class="col-sum">${monthClosed && !isLoan && sr.monthRefund > 0 ? csMoney(sr.monthRefund) : ''}</td>
-                        <td class="col-sum">${monthClosed && sr.closingBalance !== null ? csMoney(sr.closingBalance) : ''}</td>
-                    </tr>`;
-                });
-            });
-
+            const totalCollected = csR2(model.tot.loan.collected + model.tot.sav.collected);
+ 
             const html = `<!DOCTYPE html>
-<html lang="bn"><head><meta charset="UTF-8"><title>${csEsc(sheetTitle)} (${csEsc(ym)})</title>
+<html lang="bn"><head><meta charset="UTF-8"><title>${csEsc(title)} — ${csEsc(csMonthLabel(model.ym))}</title>
 <style>
-    @page {
-        size: legal landscape;
-        margin: 6mm 7mm;
-    }
+    @page { size: legal landscape; margin: 6mm 7mm; }
     * { box-sizing: border-box; }
-    body {
-        font-family: 'SolaimanLipi', Arial, sans-serif;
-        color: #0f172a;
-        margin: 0;
-        padding: 0;
-    }
-    .cs-head {
-        display: flex;
-        justify-content: space-between;
-        align-items: flex-end;
-        border-bottom: 2px solid #1e3c72;
-        padding-bottom: 4px;
-        margin-bottom: 6px;
-    }
-    .cs-head h2 {
-        margin: 0;
-        font-size: 16px;
-        color: #1e3c72;
-    }
-    .cs-meta {
-        font-size: 11px;
-        color: #1e293b;
-        line-height: 1.4;
-    }
-    table.cs-table {
-        width: 100%;
-        border-collapse: collapse;
-        table-layout: fixed;
-        font-size: ${isDaily ? '10px' : '11.5px'};
-    }
-    table.cs-table th,
-    table.cs-table td {
-        border: 1px solid #334155;
-        padding: ${isDaily ? '4px 2px' : '6px 4px'};
-        vertical-align: middle;
-        word-wrap: break-word;
-    }
-    table.cs-table th {
-        background: #e2e8f0 !important;
-        color: #0f172a;
-        font-weight: bold;
-        text-align: center;
-        -webkit-print-color-adjust: exact;
-        print-color-adjust: exact;
-    }
-    .col-sl { width: 24px; text-align: center; font-weight: bold; }
-    .col-acc { width: 52px; text-align: center; font-weight: bold; }
-    .col-name { width: 96px; text-align: left; padding-left: 4px !important; font-weight: bold; }
-    .col-type { width: 64px; text-align: left; padding-left: 4px !important; font-weight: bold; }
-    .col-bal { width: 54px; text-align: right; padding-right: 3px !important; font-weight: bold; }
-
-    .col-date-daily {
-        min-width: 31px;
-        height: 27px;
-        text-align: center;
-        font-weight: bold;
-    }
-    .col-date-wide {
-        min-width: 82px;
-        height: 30px;
-        text-align: center;
-        font-weight: bold;
-    }
-    .col-sum {
-        width: 56px;
-        height: 27px;
-        text-align: right;
-        padding-right: 4px !important;
-        font-weight: bold;
-    }
-    .cs-sign {
-        display: flex;
-        justify-content: space-between;
-        margin-top: 26px;
-        font-size: 11px;
-    }
-    .cs-sign div {
-        border-top: 1px solid #334155;
-        padding-top: 3px;
-        min-width: 145px;
-        text-align: center;
-    }
+    body { font-family: 'SolaimanLipi', Arial, sans-serif; color: #0f172a; margin: 0; padding: 0; }
+    .head { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #1e3c72; padding-bottom: 4px; margin-bottom: 6px; }
+    .head h2 { margin: 0; font-size: 16px; color: #1e3c72; }
+    .meta { font-size: 11px; line-height: 1.5; }
+    .sign { display: flex; justify-content: space-between; margin-top: 24px; font-size: 11px; }
+    .sign div { border-top: 1px solid #334155; padding-top: 3px; min-width: 150px; text-align: center; }
+    ${csTableCss(model, true)}
 </style></head>
 <body>
-    <div class="cs-head">
+    <div class="head">
         <div>
-            <h2>${csEsc(sheetTitle)}${csEsc(weekdayText)}</h2>
-            <div class="cs-meta">মাস: <b>${csEsc(ym)}</b> &nbsp;|&nbsp; মাঠকর্মী/ইউজার: <b>${csEsc(scope.userName)} (${csEsc(scope.userId)})</b> &nbsp;|&nbsp; ব্রাঞ্চ: <b>${csEsc(scope.isAll ? 'সকল ব্রাঞ্চ' : scope.branch)}</b></div>
+            <h2>${csEsc(title)} — ${csEsc(csMonthLabel(model.ym))}</h2>
+            <div class="meta">ইউজার: <b>${csEsc(scope.userName)} (${csEsc(scope.userId)})</b> &nbsp;|&nbsp; ব্রাঞ্চ: <b>${csEsc(scope.isAll ? 'সকল ব্রাঞ্চ' : scope.branch)}</b> &nbsp;|&nbsp; মোট সদস্য: <b>${csBn(model.groups.length)} জন</b>${model.monthClosed ? ` &nbsp;|&nbsp; মাসের মোট আদায়: <b>${csMoney(totalCollected, true)} টাকা</b>` : ' &nbsp;|&nbsp; <b>(মাস চলমান)</b>'}</div>
         </div>
-        <div class="cs-meta" style="text-align:right;">
-            মোট সদস্য: <b>${groups.length} জন</b><br>
-            প্রিন্টকারী: <b>${csEsc(scope.userName)} (${csEsc(scope.userId)})</b> | ${csEsc(nowStr)}
-        </div>
+        <div class="meta" style="text-align:right;">প্রিন্টকারী: <b>${csEsc(scope.userName)} (${csEsc(scope.userId)})</b><br>${csEsc(nowStr)}</div>
     </div>
-    <table class="cs-table">
-        <thead>${thead}</thead>
-        <tbody>${tbody}</tbody>
-    </table>
-    <div class="cs-sign">
-        <div>মাঠকর্মীর স্বাক্ষর</div>
-        <div>হিসাবরক্ষকের স্বাক্ষর</div>
-        <div>ম্যানেজারের স্বাক্ষর</div>
-    </div>
+    ${csTableHtml(model, true)}
+    <div class="sign"><div>মাঠকর্মীর স্বাক্ষর</div><div>হিসাবরক্ষকের স্বাক্ষর</div><div>ম্যানেজারের স্বাক্ষর</div></div>
 <script>window.onload = function () { setTimeout(function () { window.print(); }, 300); };<\/script>
 </body></html>`;
-
-            const win = window.open('', '_blank', 'width=1150,height=780');
+ 
+            const win = window.open('', '_blank', 'width=1250,height=800');
             if (!win) {
                 alert('প্রিন্ট উইন্ডো খুলতে পারেনি। অনুগ্রহ করে ব্রাউজারে পপ-আপ চালু করুন।');
                 return;
@@ -12960,90 +12890,90 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             win.document.write(html);
             win.document.close();
         }
-
+ 
         // ---------- মূল UI ----------
         async function renderCollectionSheetUI(container) {
+            csMembers = new Map();
+            csSavAll = []; csLoanAll = []; csTxns = []; csRefunds = [];
+            csLoaded = false;
+ 
             const u = getActiveSomitiUserInfo();
             const scope = csScope();
-            const defaultMonth = loanTodayLocalIso().slice(0, 7);
-
+            const today = csTodayIso();
+            const curY = Number(today.slice(0, 4));
+            const curM = today.slice(5, 7);
+            const yearOptions = [];
+            for (let y = curY - 6; y <= curY + 1; y++) yearOptions.push(`<option value="${y}" ${y === curY ? 'selected' : ''}>${csBn(y)}</option>`);
+            const monthOptions = CS_MONTHS_BN.map((n, i) => {
+                const v = String(i + 1).padStart(2, '0');
+                return `<option value="${v}" ${v === curM ? 'selected' : ''}>${n}</option>`;
+            }).join('');
+            const weekdayOptions = CS_WEEKDAY_ORDER.map(d => `<option value="${d}">${CS_WEEKDAYS_BN[d]}</option>`).join('');
+            const inp = (label, value, type) => `
+                <div>
+                    <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">${label}</label>
+                    <input type="${type || 'text'}" readonly value="${csEsc(value)}" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
+                </div>`;
+ 
             container.innerHTML = `
                 <div style="background:#f8fafc; padding:24px; border-radius:14px; border:1px solid #cbd5e1;">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:2px solid #1e3c72; padding-bottom:12px; margin-bottom:20px;">
                         <div>
                             <h3 style="margin:0; color:#1e3c72; font-size:22px;">লেনদেন — কালেকশন শিট</h3>
-                            <p style="margin:4px 0 0; font-size:13px; color:#64748b;">দৈনিক ও সাপ্তাহিক কালেকশন শিট তৈরি ও লিগাল ল্যান্ডস্কেপ পেজে প্রিন্ট করুন</p>
+                            <p style="margin:4px 0 0; font-size:13px; color:#64748b;">দৈনিক বা সাপ্তাহিক কালেকশন শিট দেখুন ও লিগাল ল্যান্ডস্কেপ কাগজে প্রিন্ট করুন</p>
                         </div>
                         <span style="background:#e3f2fd; color:#1e3c72; padding:6px 14px; border-radius:20px; font-weight:bold; font-size:13px;">COLLECTION SHEET</span>
                     </div>
-
+ 
                     <div style="background:#ffffff; padding:16px 18px; border-radius:12px; border:1px solid #cbd5e1; margin-bottom:16px; box-shadow:0 3px 10px rgba(0,0,0,0.03);">
-                        <h4 style="margin:0 0 12px; color:#1e3c72; font-size:15px;">সংগ্রাহক (লগইন ইউজার) এর তথ্য</h4>
+                        <h4 style="margin:0 0 12px; color:#1e3c72; font-size:15px;">ইউজারের তথ্য</h4>
                         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:12px;">
-                            <div>
-                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ইউজার আইডি:</label>
-                                <input type="text" readonly value="${csEsc(u.userId)}" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
-                            </div>
-                            <div>
-                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ইউজার নাম:</label>
-                                <input type="text" readonly value="${csEsc(u.userName)}" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
-                            </div>
-                            <div>
-                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">ব্রাঞ্চ:</label>
-                                <input type="text" readonly value="${csEsc(scope.isAll ? 'সকল ব্রাঞ্চ' : u.branch)}" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
-                            </div>
-                            <div>
-                                <label style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">রানিং ডেট:</label>
-                                <input type="date" readonly value="${loanTodayLocalIso()}" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; background:#eef2f6; font-weight:bold;">
-                            </div>
+                            ${inp('ইউজার আইডি:', u.userId)}
+                            ${inp('ইউজার নাম:', u.userName)}
+                            ${inp('ব্রাঞ্চ:', scope.isAll ? 'সকল ব্রাঞ্চ' : u.branch)}
+                            ${inp('রানিং ডেট:', today, 'date')}
                         </div>
                     </div>
-
-                    <div style="background:#eef4ff; padding:16px 18px; border-radius:12px; border:1px solid #90caf9; margin-bottom:18px;">
-                        <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:end;">
-                            <div>
-                                <label for="csMonthInput" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মাস নির্বাচন:</label>
-                                <input type="month" id="csMonthInput" value="${defaultMonth}" onchange="document.getElementById('csMonthSearch').value=''; csRefresh();" style="padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">
-                            </div>
-                            <div style="min-width:200px;">
-                                <label for="csMonthSearch" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মাস লিখে সার্চ (যেমন 2026-12 / ডিসেম্বর ২০২৬):</label>
-                                <input type="text" id="csMonthSearch" placeholder="2026-12 বা ডিসেম্বর ২০২৬" onkeydown="if(event.key==='Enter'){event.preventDefault();csRefresh();}" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; box-sizing:border-box;">
-                            </div>
+ 
+                    <div style="background:#eef4ff; padding:16px 18px; border-radius:12px; border:1px solid #90caf9; margin-bottom:12px;">
+                        <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:end;">
                             <div>
                                 <label for="csSheetType" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">শিটের ধরন:</label>
                                 <select id="csSheetType" onchange="csOnTypeChange()" style="padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">
-                                    <option value="daily">দৈনিক (ঋণ, দৈনিক ও মাসিক সঞ্চয়)</option>
-                                    <option value="weekly">সাপ্তাহিক (ঋণ, সাপ্তাহিক ও মাসিক সঞ্চয়)</option>
+                                    <option value="daily">দৈনিক কালেকশন শিট</option>
+                                    <option value="weekly">সাপ্তাহিক কালেকশন শিট</option>
                                 </select>
                             </div>
                             <div id="csWeekdayWrap" style="display:none;">
                                 <label for="csWeekdaySelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">সাপ্তাহিক বার:</label>
                                 <select id="csWeekdaySelect" onchange="csRenderTable()" style="padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">
                                     <option value="">সব বার (সপ্তাহ ১–৫)</option>
-                                    <option value="6">শনিবার</option>
-                                    <option value="0">রবিবার</option>
-                                    <option value="1">সোমবার</option>
-                                    <option value="2">মঙ্গলবার</option>
-                                    <option value="3">বুধবার</option>
-                                    <option value="4">বৃহস্পতিবার</option>
-                                    <option value="5">শুক্রবার</option>
+                                    ${weekdayOptions}
                                 </select>
                             </div>
-                            <button type="button" id="csRefreshBtn" onclick="csRefresh()" style="padding:10px 20px; background:#1e3c72; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">সার্চ / লোড</button>
+                            <div>
+                                <label for="csMonthSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">মাস:</label>
+                                <select id="csMonthSelect" onchange="csRefresh()" style="padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">${monthOptions}</select>
+                            </div>
+                            <div>
+                                <label for="csYearSelect" style="display:block; font-weight:bold; margin-bottom:5px; font-size:13px; color:#1e3c72;">বছর:</label>
+                                <select id="csYearSelect" onchange="csRefresh()" style="padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:white; font-weight:bold;">${yearOptions.join('')}</select>
+                            </div>
+                            <button type="button" id="csRefreshBtn" onclick="csRefresh()" style="padding:10px 20px; background:#0284c7; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">লোড / রিফ্রেশ</button>
                             <button type="button" onclick="csPrintSheet()" style="padding:10px 22px; background:#7c3aed; color:white; border:none; border-radius:8px; cursor:pointer; font-weight:bold;">প্রিন্ট (Legal Landscape)</button>
                         </div>
-                        <div style="margin-top:10px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:12.5px; color:#1e3c72;">
-                            <span>বিঃদ্রঃ মাসের মাঝে পূর্বের স্থিতি অপরিবর্তিত থাকে ও জমা হওয়া কিস্তি তারিখের ঘরে দেখাবে; মাস শেষে মোট ও সঞ্চয় ফেরত যোগ-বিয়োগ হয়ে স্থিতি বের হবে।</span>
-                            <span id="csCountBadge" style="background:#e0f2fe; color:#0369a1; padding:3px 12px; border-radius:14px; font-weight:bold;">মোট সদস্য: 0 জন</span>
-                        </div>
+                        <div style="margin-top:12px;"><span id="csCountBadge" style="background:#e0f2fe; color:#0369a1; padding:4px 14px; border-radius:14px; font-weight:bold; font-size:13px;"></span></div>
                     </div>
-
+ 
+                    <div id="csStatusBar" style="margin-bottom:14px; padding:10px 14px; border:1px solid #fde68a; border-radius:8px; font-size:13px; font-weight:bold; line-height:1.6;"></div>
+ 
                     <div id="csTableWrap" style="background:#ffffff; padding:14px; border-radius:12px; border:1px solid #cbd5e1;"></div>
                 </div>
             `;
-
+ 
             await csRefresh();
-        } 
+        }
+
         // =========================================================================
         // লেনদেন: বকেয়া লিস্ট (Trans-4) — ব্রাঞ্চভিত্তিক সকল ইউজারের বকেয়া ও কালেকশন
         // নির্ভরতা: Loan-1 (loanTodayLocalIso, loanBanglaDigitsToEnglish, loanFormatMoney,
