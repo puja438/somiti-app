@@ -6152,56 +6152,69 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
           const a=[['ইউজার আইডি',u.code||u.id],['নাম',u.name],['ব্রাঞ্চ',u.branch],['পদবী/রোল',u.designation||u.role],['মোবাইল',u.mobile||u.phone],['স্ট্যাটাস',u.status]];
           box.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+a.map(x=>'<div><small>'+crEsc(x[0])+'</small><b style="display:block">'+crEsc(x[1]||'-')+'</b></div>').join('')+'</div>';
         }
-        async function crFetchAccountsForMembers(collectionName, accNumbers){
-          const out=[];const unique=[...new Set(accNumbers.map(x=>String(x||'').trim()).filter(Boolean))];
-          for(let i=0;i<unique.length;i+=30){
-            const chunk=unique.slice(i,i+30);
-            const snap=await window.getDocs(window.query(window.collection(window.db,collectionName),window.where('accNumber','in',chunk)));
-            snap.forEach(d=>out.push(Object.assign({id:d.id},d.data()||{})));
-          }
-          return out;
-        }
         async function crAutoFillUserCollections(user){
           crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};
+          const selectedDate=String(document.getElementById('crDate')?.value||'').trim();
+          if(!selectedDate){crRenderLists();return {members:0,loans:0,savings:0,deposits:0};}
+          const userId=String(user.code||user.id||'').trim();
           const memberSnap=await window.getDocs(window.collection(window.db,'members'));
-          const members=[];memberSnap.forEach(d=>{const m=Object.assign({id:d.id},d.data()||{});if(String(m.userId||'').trim()===String(user.code||user.id||'').trim())members.push(m);});
-          const accNumbers=members.map(m=>String(m.accNumber||m.id||'').trim()).filter(Boolean);
-          if(!accNumbers.length){crRenderLists();return {members:0,loans:0,savings:0,deposits:0};}
-          const [loans,savings,deposits]=await Promise.all([
-            crFetchAccountsForMembers('loan_accounts',accNumbers),
-            crFetchAccountsForMembers('savings',accNumbers),
-            crFetchAccountsForMembers('deposits',accNumbers)
-          ]);
+          const members=[];memberSnap.forEach(d=>{const m=Object.assign({id:d.id},d.data()||{});if(String(m.userId||'').trim()===userId)members.push(m);});
+          const memberByAcc=new Map();
+          members.forEach(m=>{const acc=String(m.accNumber||m.id||'').trim();if(acc)memberByAcc.set(acc,m);});
+          const memberNos=new Set(memberByAcc.keys());
+          if(!memberNos.size){crRenderLists();return {members:0,loans:0,savings:0,deposits:0};}
+          const txSnap=await window.getDocs(window.collection(window.db,'collection_transactions'));
+          const grouped=new Map();
+          txSnap.forEach(d=>{
+            const t=Object.assign({id:d.id},d.data()||{});
+            if(String(t.date||'').slice(0,10)!==selectedDate)return;
+            const memberAcc=String(t.memberAcc||'').trim();
+            const accountNo=String(t.accountNumber||'').trim();
+            const acc=memberNos.has(memberAcc)?memberAcc:(memberNos.has(accountNo)?accountNo:'');
+            if(!acc)return;
+            const rawKind=String(t.kind||'').toLowerCase();
+            const typeText=String(t.collectionType||'').trim();
+            let key='';
+            if(rawKind==='loan'||typeText==='ঋণ')key='loan';
+            else if(rawKind==='savings'||['সঞ্চয়','সেভিংস','DPS'].includes(typeText))key='savings';
+            else if(rawKind==='deposit'||typeText==='ডিপোজিট'||typeText==='ডিপোজিট কালেকশন')key='deposit';
+            if(!key)return;
+            const typeKey=String(t.accountTypeKey||'').trim();
+            const typeLabel=String(t.accountTypeLabel||COL_TYPE_LABELS[typeKey]||typeText||'').trim();
+            const groupKey=key+'|'+acc+'|'+(typeKey||typeLabel||key);
+            const amount=Number(t.totalAmount??t.amount??0)||0;
+            if(!grouped.has(groupKey))grouped.set(groupKey,{key,acc,typeKey,typeLabel,amount:0,count:0});
+            const row=grouped.get(groupKey);row.amount+=amount;row.count++;
+          });
           let loanCount=0,savingsCount=0,depositCount=0;
-          loans.filter(a=>(a.status||'Active')!=='Closed').forEach(a=>{
-            const schedule=colSchedule('loan',a);const due=colDueInfo(schedule,loanTodayLocalIso(),a.lastCollectionDate);
-            if(due.totalDue>0){const label=COL_TYPE_LABELS[schedule.typeKey]||a.loanType||'ঋণ';crItems.loan.push({type:label+' (হিসাব: '+(a.loanAccountNumber||a.id)+')',description:String(a.loanAccountNumber||a.id),amount:Math.round(due.totalDue*100)/100});loanCount++;}
-          });
-          savings.filter(a=>(a.status||'Active')!=='Closed').forEach(a=>{
-            const schedule=colSchedule('savings',a);const due=colDueInfo(schedule,loanTodayLocalIso(),a.lastCollectionDate);
-            if(due.totalDue>0){const label=COL_TYPE_LABELS[schedule.typeKey]||a.savingsType||'সঞ্চয়';crItems.savings.push({type:label+' (হিসাব: '+(a.savingsAccNumber||a.id)+')',description:String(a.savingsAccNumber||a.id),amount:Math.round(due.totalDue*100)/100});savingsCount++;}
-          });
-          deposits.filter(a=>(a.status||'Active')!=='Closed').forEach(a=>{
-            const amount=Number(a.amount)||0;
-            if(amount>0){crItems.deposit.push({type:'ডিপোজিট কালেকশন (হিসাব: '+(a.depositAccNumber||a.id)+')',description:String(a.depositAccNumber||a.id),amount:Math.round(amount*100)/100});depositCount++;}
+          grouped.forEach(row=>{
+            if(row.amount<=0)return;
+            const label=row.typeLabel||({loan:'ঋণ',savings:'সঞ্চয়',deposit:'ডিপোজিট'}[row.key]);
+            crItems[row.key].push({type:label+' (হিসাব: '+row.acc+')',description:row.acc,amount:Math.round(row.amount*100)/100,source:'collection_transactions',sourceDate:selectedDate,sourceCount:row.count});
+            if(row.key==='loan')loanCount++;else if(row.key==='savings')savingsCount++;else if(row.key==='deposit')depositCount++;
           });
           crRenderLists();
           return {members:members.length,loans:loanCount,savings:savingsCount,deposits:depositCount};
         }
+        async function crReloadSelectedDate(){
+          if(!cashReceiveTargetUser)return;
+          const message=document.getElementById('crSearchMessage');
+          if(message)message.innerText='নির্বাচিত তারিখের কালেকশন খোঁজা হচ্ছে...';
+          try{
+            const counts=await crAutoFillUserCollections(cashReceiveTargetUser);
+            const totalItems=counts.loans+counts.savings+counts.deposits;
+            if(message)message.innerText='তারিখ '+document.getElementById('crDate').value+' অনুযায়ী কালেকশন: ঋণ '+counts.loans+'টি, সঞ্চয় '+counts.savings+'টি, ডিপোজিট '+counts.deposits+'টি। '+(totalItems?'ট্রানজেকশন থেকে স্বয়ংক্রিয়ভাবে যোগ হয়েছে।':'এই তারিখে কোনো কালেকশন পাওয়া যায়নি।');
+          }catch(e){console.error(e);if(message)message.innerText='তারিখ অনুযায়ী কালেকশন আনতে সমস্যা হয়েছে: '+(e.message||'');}
+        }
         async function crSearchUser(){
           const id=String(document.getElementById('crTargetUserId')?.value||'').trim();if(!id){alert('ইউজার আইডি লিখুন।');return;}
-          document.getElementById('crSearchMessage').innerText='সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
-          try{const snap=await window.getDoc(window.doc(window.db,'app_users',id));if(!snap.exists()){document.getElementById('crSearchMessage').innerText='ইউজার পাওয়া যায়নি।';return;}cashReceiveTargetUser=Object.assign({id:snap.id},snap.data()||{});crShowTarget(cashReceiveTargetUser);document.getElementById('crSearchMessage').innerText='ইউজার পাওয়া গেছে।';}
-          catch(e){console.error(e);document.getElementById('crSearchMessage').innerText='সার্চে সমস্যা হয়েছে।';}
-          const message=document.getElementById('crSearchMessage');message.innerText='ইউজার ও তার হিসাব সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
+          const message=document.getElementById('crSearchMessage');message.innerText='ইউজার ও তারিখের কালেকশন সার্চ হচ্ছে...';cashReceiveTargetUser=null;crShowTarget(null);
           crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};crRenderLists();
           try{
             const snap=await window.getDoc(window.doc(window.db,'app_users',id));
             if(!snap.exists()){message.innerText='ইউজার পাওয়া যায়নি।';return;}
             cashReceiveTargetUser=Object.assign({id:snap.id},snap.data()||{});crShowTarget(cashReceiveTargetUser);
-            const counts=await crAutoFillUserCollections(cashReceiveTargetUser);
-            const totalItems=counts.loans+counts.savings+counts.deposits;
-            message.innerText='ইউজার পাওয়া গেছে। '+counts.members+' জন সদস্যের হিসাব দেখা হয়েছে। অটো যোগ: ঋণ '+counts.loans+'টি, সঞ্চয় '+counts.savings+'টি, ডিপোজিট '+counts.deposits+'টি। '+(totalItems?'প্রতিটি আইটেমের টাকা ও মোট নিচে বসানো হয়েছে।':'বর্তমানে কোনো বকেয়া ঋণ/সঞ্চয় বা ডিপোজিট ব্যালেন্স পাওয়া যায়নি।');
+            await crReloadSelectedDate();
           }catch(e){console.error(e);message.innerText='সার্চে সমস্যা হয়েছে: '+(e.message||'');}
         }
         function crInputBlock(label,key,extra){
@@ -6216,7 +6229,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
           const now=new Date(),iso=new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString();
           const loanExtra='<select id="crLoanType" style="display:block;width:100%;padding:9px;margin-top:8px;border:1px solid #cbd5e1;border-radius:7px"><option>দৈনিক ঋণ</option><option>সাপ্তাহিক ঋণ</option><option>মাসিক ঋণ</option><option>মাসিক ইন্টারেস্ট</option></select>';
           const savingsExtra='<select id="crSavingsType" style="display:block;width:100%;padding:9px;margin-top:8px;border:1px solid #cbd5e1;border-radius:7px"><option>দৈনিক সঞ্চয়</option><option>সাপ্তাহিক সঞ্চয়</option><option>মাসিক ডিপিএস</option></select>';
-          container.innerHTML='<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:14px;padding:22px"><h3 style="color:#1e3c72">💵 ক্যাশ গ্রহণ</h3><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>১. ক্যাশ গ্রহণকারীর তথ্য</h4><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px"><div>ইউজার আইডি <b style="display:block">'+crEsc(receiver.code||u.userId)+'</b></div><div>নাম <b style="display:block">'+crEsc(receiver.name||u.userName||'-')+'</b></div><div>ব্রাঞ্চ <b style="display:block">'+crEsc(receiver.branch||u.branch||'-')+'</b></div><div>পদবী/রোল <b style="display:block">'+crEsc(receiver.designation||receiver.role||'-')+'</b></div><div>মোবাইল <b style="display:block">'+crEsc(receiver.mobile||receiver.phone||'-')+'</b></div></div></section><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>২. যার কাছ থেকে ক্যাশ গ্রহণ</h4><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="crTargetUserId" placeholder="ইউজার আইডি" style="flex:1;min-width:180px;padding:11px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="crSearchUser()" style="padding:10px 20px;background:#1e3c72;color:white;border:0;border-radius:8px">সার্চ</button></div><p id="crSearchMessage"></p><div id="crTargetUserCard" style="padding:12px;background:#f8fafc">ইউজার আইডি দিয়ে সার্চ করুন।</div></section><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৩. খাতভিত্তিক কালেকশন — প্রতিটি আইটেম যোগ করতে ওকে চাপুন</h4>'+crInputBlock('ঋণ কালেকশন','loan',loanExtra)+crInputBlock('সঞ্চয় কালেকশন','savings',savingsExtra)+crInputBlock('ডিপোজিট কালেকশন','deposit','<p style="font-size:13px;color:#64748b;margin:5px 0">একক ডিপোজিট কালেকশন</p>')+crInputBlock('ভর্তি ফি কালেকশন','admission','')+crInputBlock('বীমা কালেকশন','insurance','')+crInputBlock('অন্যান্য কালেকশন','other','<input id="crOtherDescription" placeholder="কী বিষয়ে কালেকশন" style="display:block;width:100%;padding:9px;margin-top:8px;border:1px solid #cbd5e1;border-radius:7px">')+'<div style="margin-top:16px;padding:16px;background:#eff6ff;border:1px solid #93c5fd;border-radius:10px;display:flex;justify-content:space-between;align-items:center"><b>সর্বমোট গৃহীত ক্যাশ</b><strong style="font-size:23px;color:#047857">৳ <span id="crGrandTotal">0.00</span></strong></div></section><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৪. তারিখ, সময় ও নোট</h4><label>তারিখ <input id="crDate" type="date" value="'+iso.slice(0,10)+'"></label> <label>সময় <input id="crTime" type="time" step="1" value="'+iso.slice(11,19)+'"></label><p>আলোচনা / নোট</p><textarea id="crNote" rows="3" style="width:100%;box-sizing:border-box;padding:10px" placeholder="ক্যাশ গ্রহণের সময় কী কথা হয়েছে লিখুন"></textarea></section><button id="crSaveBtn" onclick="saveCashReceive()" style="padding:12px 24px;background:#15803d;color:white;border:0;border-radius:8px;font-weight:bold">💾 ক্যাশ গ্রহণ সেভ করুন</button><button onclick="clearCashReceiveForm()" style="padding:12px 20px;margin-left:7px">ফর্ম ক্লিয়ার</button><div id="crSaveResult"></div></div>';
+          container.innerHTML='<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:14px;padding:22px"><h3 style="color:#1e3c72">💵 ক্যাশ গ্রহণ</h3><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>১. ক্যাশ গ্রহণকারীর তথ্য</h4><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px"><div>ইউজার আইডি <b style="display:block">'+crEsc(receiver.code||u.userId)+'</b></div><div>নাম <b style="display:block">'+crEsc(receiver.name||u.userName||'-')+'</b></div><div>ব্রাঞ্চ <b style="display:block">'+crEsc(receiver.branch||u.branch||'-')+'</b></div><div>পদবী/রোল <b style="display:block">'+crEsc(receiver.designation||receiver.role||'-')+'</b></div><div>মোবাইল <b style="display:block">'+crEsc(receiver.mobile||receiver.phone||'-')+'</b></div></div></section><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>২. যার কাছ থেকে ক্যাশ গ্রহণ</h4><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="crTargetUserId" placeholder="ইউজার আইডি" style="flex:1;min-width:180px;padding:11px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="crSearchUser()" style="padding:10px 20px;background:#1e3c72;color:white;border:0;border-radius:8px">সার্চ</button></div><p id="crSearchMessage"></p><div id="crTargetUserCard" style="padding:12px;background:#f8fafc">ইউজার আইডি দিয়ে সার্চ করুন।</div></section><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৩. খাতভিত্তিক কালেকশন — প্রতিটি আইটেম যোগ করতে ওকে চাপুন</h4>'+crInputBlock('ঋণ কালেকশন','loan',loanExtra)+crInputBlock('সঞ্চয় কালেকশন','savings',savingsExtra)+crInputBlock('ডিপোজিট কালেকশন','deposit','<p style="font-size:13px;color:#64748b;margin:5px 0">একক ডিপোজিট কালেকশন</p>')+crInputBlock('ভর্তি ফি কালেকশন','admission','')+crInputBlock('বীমা কালেকশন','insurance','')+crInputBlock('অন্যান্য কালেকশন','other','<input id="crOtherDescription" placeholder="কী বিষয়ে কালেকশন" style="display:block;width:100%;padding:9px;margin-top:8px;border:1px solid #cbd5e1;border-radius:7px">')+'<div style="margin-top:16px;padding:16px;background:#eff6ff;border:1px solid #93c5fd;border-radius:10px;display:flex;justify-content:space-between;align-items:center"><b>সর্বমোট গৃহীত ক্যাশ</b><strong style="font-size:23px;color:#047857">৳ <span id="crGrandTotal">0.00</span></strong></div></section><section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৪. তারিখ, সময় ও নোট</h4><label>তারিখ <input id="crDate" type="date" value="'+iso.slice(0,10)+'" onchange="crReloadSelectedDate()"></label> <label>সময় <input id="crTime" type="time" step="1" value="'+iso.slice(11,19)+'"></label><p>আলোচনা / নোট</p><textarea id="crNote" rows="3" style="width:100%;box-sizing:border-box;padding:10px" placeholder="ক্যাশ গ্রহণের সময় কী কথা হয়েছে লিখুন"></textarea></section><button id="crSaveBtn" onclick="saveCashReceive()" style="padding:12px 24px;background:#15803d;color:white;border:0;border-radius:8px;font-weight:bold">💾 ক্যাশ গ্রহণ সেভ করুন</button><button onclick="clearCashReceiveForm()" style="padding:12px 20px;margin-left:7px">ফর্ম ক্লিয়ার</button><div id="crSaveResult"></div></div>';
           crRenderLists();
         }
         function crBuildReceipt(data){
