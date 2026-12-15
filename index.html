@@ -6153,7 +6153,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
           box.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+a.map(x=>'<div><small>'+crEsc(x[0])+'</small><b style="display:block">'+crEsc(x[1]||'-')+'</b></div>').join('')+'</div>';
         }
         async function crAutoFillUserCollections(user){
-          crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};
+          const manualItems={admission:crItems.admission||[],insurance:crItems.insurance||[],other:crItems.other||[]};
+          crItems={loan:[],savings:[],deposit:[],admission:manualItems.admission,insurance:manualItems.insurance,other:manualItems.other};
           const selectedDate=String(document.getElementById('crDate')?.value||'').trim();
           if(!selectedDate){crRenderLists();return {members:0,loans:0,savings:0,deposits:0};}
           const userId=String(user.code||user.id||'').trim();
