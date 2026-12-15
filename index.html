@@ -7149,7 +7149,7 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
           {h:'সদস্যের তথ্য',f:r=>'<b>'+savListEsc(r.memberName||r.member?.name||'-')+'</b><br>Acc: '+savListEsc(r.accNumber||'-')+'<br>NID: '+savListEsc(r.nid||r.member?.nid||'-')},
           {h:'নমিনি',f:r=>savListEsc(r.nomineeName||r.nominee?.name||'-')},{h:'সঞ্চয়ের ধরন',f:r=>savListEsc(({daily:'দৈনিক সঞ্চয়',weekly:'সাপ্তাহিক DPS',monthly:'মাসিক DPS'})[r._typeKey]||r.savingsType||'-')},
           {h:'মেয়াদ',f:r=>savListEsc(r.tenure||'-')},{h:'সুদের হার',f:r=>savListEsc(r.interestRate||r.interestPercent||'-')+'%'},
-          {h:'প্রতি কিস্তি',f:r=>savListMoney(r.installmentAmount)},{h:'মোট কিস্তি',f:r=>(Number(r.totalInstallments)||0)+' টি'},
+          {h:'প্রতি কিস্তি',f:r=>savListMoney(r.installmentAmount)},{h:'মোট কিস্তি',f:r=>(Number(r.totalInstallments)||0)+' টি'},{h:'কালেকশন সংখ্যা',f:r=>(Number(r._collectionCount)||0)+' টি'},
           {h:'মোট জমা',f:r=>'<b>'+savListMoney(r._collectedTotal)+'</b>'},{h:'মুনাফা',f:r=>savListMoney(r._earnedProfit)},
           {h:'খোলার তারিখ',f:r=>savListDate(r.date)},{h:'মেয়াদপূর্তি',f:r=>savListDate(r.maturityDate)},{h:'ব্রাঞ্চ',f:r=>savListEsc(r.branch||'-')}
         ];
