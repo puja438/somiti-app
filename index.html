@@ -6113,6 +6113,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
         } 
          // হিসাব ও রিপোর্ট: ক্যাশ গ্রহণ
         let cashReceiveTargetUser=null,cashReceiveReceiverProfile=null,cashReceiveBusy=false;
+        let crLastReceiptData=null;
+        function crPrintLastReceipt(){if(crLastReceiptData)crBuildReceipt(crLastReceiptData);}
         let crItems={loan:[],savings:[],deposit:[],admission:[],insurance:[],other:[]};
         function crEsc(v){return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
         function crMoney(v){return (Number(v)||0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});}
@@ -6185,7 +6187,8 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             const items=JSON.parse(JSON.stringify(crItems));const amounts={loan:crSum('loan'),savings:crSum('savings'),deposit:crSum('deposit'),admissionFee:crSum('admission'),insurance:crSum('insurance'),other:crSum('other')};
             const payload={transactionNumber:txNo,date,time,createdAt:new Date().toISOString(),receiverUserId:u.userId,receiverUserName:u.userName||'',receiverBranch:u.branch||'',receiverRole:localStorage.getItem('loggedUserRole')||'',receiverProfile:cashReceiveReceiverProfile||{},receivedFromUserId:String(cashReceiveTargetUser.code||cashReceiveTargetUser.id||''),receivedFromUserName:String(cashReceiveTargetUser.name||''),receivedFromBranch:String(cashReceiveTargetUser.branch||''),receivedFromRole:String(cashReceiveTargetUser.designation||cashReceiveTargetUser.role||''),receivedFromMobile:String(cashReceiveTargetUser.mobile||cashReceiveTargetUser.phone||''),payerProfile:cashReceiveTargetUser,items,amounts,totalAmount:Math.round(total*100)/100,note:String(document.getElementById('crNote').value||'').trim(),branch:u.branch||'',status:'Completed'};
             await window.setDoc(window.doc(window.db,'cash_receipts',txNo),payload);
-            document.getElementById('crSaveResult').innerHTML='<div style="background:#ecfdf5;padding:15px;margin-top:14px;border:1px solid #86efac;border-radius:10px"><b>ক্যাশ গ্রহণ সফলভাবে সেভ হয়েছে!</b><p>ট্রানজেকশন নম্বর: <b>'+crEsc(txNo)+'</b></p><p>মোট গ্রহণ: ৳ '+crMoney(total)+'</p><p>'+crEsc(date)+' '+crEsc(time)+'</p><button onclick="crBuildReceipt('+JSON.stringify({transactionNumber:txNo,date,time,totalAmount:total,items,receiver:cashReceiveReceiverProfile||{},payer:cashReceiveTargetUser,note:String(document.getElementById('crNote').value||'').trim()}).replace(/</g,'\\u003c')+')">🖨️ রশিদ প্রিন্ট করুন</button></div>';
+            crLastReceiptData={transactionNumber:txNo,date,time,totalAmount:total,items,receiver:cashReceiveReceiverProfile||{},payer:cashReceiveTargetUser,note:String(document.getElementById('crNote').value||'').trim()};
+            document.getElementById('crSaveResult').innerHTML='<div style="background:#ecfdf5;padding:15px;margin-top:14px;border:1px solid #86efac;border-radius:10px"><b>ক্যাশ গ্রহণ সফলভাবে সেভ হয়েছে!</b><p>ট্রানজেকশন নম্বর: <b>'+crEsc(txNo)+'</b></p><p>মোট গ্রহণ: ৳ '+crMoney(total)+'</p><p>'+crEsc(date)+' '+crEsc(time)+'</p><button onclick="crPrintLastReceipt()">🖨️ রশিদ প্রিন্ট করুন</button></div>';
             alert('ক্যাশ গ্রহণ সফল। ট্রানজেকশন নম্বর: '+txNo);
           }catch(e){console.error(e);alert('ক্যাশ গ্রহণ সেভ করতে সমস্যা হয়েছে।');}
           finally{cashReceiveBusy=false;const b=document.getElementById('crSaveBtn');if(b){b.disabled=false;b.innerText='💾 ক্যাশ গ্রহণ সেভ করুন';}}
