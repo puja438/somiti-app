@@ -616,6 +616,8 @@
                 await renderSavingsDpsUI(formArea);
              } else if (moduleKey === 'Savings-2') {
                 await renderSavingsSearchUpdateUI(formArea);
+             } else if (moduleKey === 'Savings-5') {
+                await renderSavingsHistoryUI(formArea);
              } else if (moduleKey === 'Loan-1') {
                 await renderLoanApplicationUI(formArea);
              } else if (moduleKey === 'Loan-2') {
@@ -7124,7 +7126,137 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
             const userInfo = getActiveSomitiUserInfo();
             savFillUserInfoBar(userInfo.userId, userInfo.userName, userInfo.branch);
             renderSavingsSearchListTable([]);
+        }  
+        /* ================= সঞ্চয়-৫ লেনদেনের ইতিহাস ================= */
+        let shAccounts=[], shDeposits=[], shRefunds=[], shMember=null, shBusy=false;
+        const SH_ALL_BRANCH_RE=/^\s*(সব|সকল)\s*শাখা\s*$|^\s*all\s*branch(es)?\s*$/i;
+
+         function shScope(){
+         const u=getActiveSomitiUserInfo(), branch=String(u.branch||'').trim();
+         return {isAll:u.userId==='admin'||SH_ALL_BRANCH_RE.test(branch),userId:String(u.userId||''),userName:u.userName||'',branch};
         }
+function shEsc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function shN(v){return Number(v)||0;}
+function shMoney(v){return shN(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function shDate(v){const s=String(v||'').slice(0,10);return /^\d{4}-\d{2}-\d{2}$/.test(s)?s.slice(8,10)+'-'+s.slice(5,7)+'-'+s.slice(0,4):(s||'-');}
+function shTime(v){try{const d=v&&v.toDate?v.toDate():new Date(v||'');return isNaN(d.getTime())?'-':d.toLocaleTimeString('en-GB');}catch(e){return '-';}}
+function shNo(r){return String(r.savingsAccNumber||r.id||'').trim();}
+
+async function shFetch(col,scope,branchField){
+ let snap;
+ if(!scope.isAll&&window.query&&window.where){
+  snap=await window.getDocs(window.query(window.collection(window.db,col),window.where(branchField,'==',scope.branch)));
+ }else snap=await window.getDocs(window.collection(window.db,col));
+ const out=[]; snap.forEach(d=>{const r=Object.assign({id:d.id},d.data()||{});if(scope.isAll||String(r[branchField]||'').trim()===scope.branch)out.push(r);});
+ return out;
+}
+async function shLoad(scope){
+ if(!scope.isAll&&!scope.branch)throw new Error('আপনার ব্যবহারকারীর হিসাবে শাখা নির্ধারণ করা নেই।');
+ const [a,d,r]=await Promise.all([
+  shFetch('savings',scope,'branch'),
+  shFetch('collection_transactions',scope,'branch'),
+  shFetch('savings_refunds',scope,'refundedByBranch')
+ ]);
+ shAccounts=a;
+ shDeposits=d.filter(t=>t.kind==='savings'||t.collectionType==='সঞ্চয়'||t.collectionType==='সেভিংস'||t.collectionType==='DPS');
+ shRefunds=r;
+}
+async function renderSavingsHistoryUI(container){
+ shAccounts=[];shDeposits=[];shRefunds=[];shMember=null;
+ const u=shScope(), now=new Date(), today=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');
+ container.innerHTML=`
+ <div style="background:#f8fafc;padding:24px;border:1px solid #cbd5e1;border-radius:14px">
+ <div style="border-bottom:2px solid #1e3c72;margin-bottom:16px"><h3 style="color:#1e3c72">সঞ্চয় ও DPS — লেনদেনের ইতিহাস</h3><p>অ্যাকাউন্ট নম্বর, জাতীয় পরিচয়পত্র নম্বর অথবা সঞ্চয়/DPS নম্বর দিয়ে খুঁজুন</p></div>
+ <div style="background:white;padding:14px;border:1px solid #cbd5e1;border-radius:9px;margin-bottom:14px">
+ <b>রিপোর্ট প্রস্তুতকারীর তথ্য</b><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-top:8px">
+ <label>ব্যবহারকারীর আইডি<input id="shUserId" readonly value="${shEsc(u.userId)}" style="width:100%;padding:8px"></label>
+ <label>ব্যবহারকারীর নাম<input id="shUserName" readonly value="${shEsc(u.userName)}" style="width:100%;padding:8px"></label>
+ <label>শাখা<input id="shBranch" readonly value="${shEsc(u.isAll?'সকল শাখা':u.branch)}" style="width:100%;padding:8px"></label>
+ <label>তারিখ<input id="shReportDate" readonly value="${today}" style="width:100%;padding:8px"></label></div></div>
+ <div style="background:#eef4ff;padding:14px;border:1px solid #90caf9;border-radius:9px;margin-bottom:14px">
+ <div style="display:flex;gap:8px;flex-wrap:wrap"><input id="shSearchInput" placeholder="সদস্যের অ্যাকাউন্ট নম্বর / জাতীয় পরিচয়পত্র নম্বর / সঞ্চয় বা DPS নম্বর লিখুন" style="flex:1;min-width:230px;padding:11px">
+ <button onclick="shSearch()" style="padding:10px 20px">খুঁজুন</button><button onclick="shClear()" style="padding:10px 16px">মুছুন</button></div>
+ <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px"><b>সময়সীমা:</b>
+ <select id="shPeriodMode" onchange="shRender()"><option value="all">সকল — সম্পূর্ণ লেনদেনের ইতিহাস</option><option value="month">নির্দিষ্ট মাস</option></select>
+ <input id="shMonth" type="month" value="${today.slice(0,7)}" onchange="shRender()">
+ <button onclick="shPrint()" style="padding:9px 18px">প্রিন্ট</button></div>
+ <small>মাস নির্বাচন করলে ওই মাসে জমা বা উত্তোলন হয়েছে এমন হিসাব দেখাবে।</small></div>
+ <div id="shMemberInfo"></div><div id="shCards"></div></div>`;
+}
+async function shSearch(){
+ if(shBusy)return;
+ const raw=(document.getElementById('shSearchInput')?.value||'').trim();
+ const token=typeof loanBanglaDigitsToEnglish==='function'?loanBanglaDigitsToEnglish(raw):raw;
+ if(!token){alert('অ্যাকাউন্ট নম্বর, জাতীয় পরিচয়পত্র নম্বর অথবা সঞ্চয়/DPS নম্বর লিখুন।');return;}
+ const scope=shScope();shBusy=true;
+ const btn=document.querySelector('button[onclick="shSearch()"]');if(btn){btn.disabled=true;btn.textContent='খোঁজা হচ্ছে...';}
+ try{
+  await shLoad(scope);
+  const exact=shAccounts.filter(r=>shNo(r)===token);
+  shAccounts=exact.length?exact:shAccounts.filter(r=>String(r.accNumber||'').trim()===token||String(r.nid||'').trim()===token);
+  if(!shAccounts.length){shDeposits=[];shRefunds=[];shMember=null;shRender();alert('এই শাখায় কোনো সঞ্চয়/DPS লেনদেনের ইতিহাস পাওয়া যায়নি।');return;}
+  const nos=new Set(shAccounts.map(shNo)), accs=new Set(shAccounts.map(r=>String(r.accNumber||'').trim()));
+  shDeposits=shDeposits.filter(t=>nos.has(String(t.accountNumber||'').trim())||accs.has(String(t.memberAcc||'').trim()));
+  shRefunds=shRefunds.filter(r=>nos.has(String(r.savingsAccNumber||'').trim()));
+  const f=shAccounts[0];shMember={name:f.memberName||'-',accNumber:f.accNumber||'-',nid:f.nid||'-',branch:f.branch||'-'};
+  shRender();
+ }catch(e){console.error(e);alert('লেনদেনের ইতিহাস লোড করতে সমস্যা: '+(e.message||e));}
+ finally{shBusy=false;if(btn){btn.disabled=false;btn.textContent='খুঁজুন';}}
+}
+function shTx(no){
+ const mode=document.getElementById('shPeriodMode')?.value||'all', month=document.getElementById('shMonth')?.value||'';
+ const ds=shDeposits.filter(t=>String(t.accountNumber||'').trim()===no&&(mode!=='month'||!month||String(t.date||'').slice(0,7)===month)).map(t=>({...t,_typ:'জমা'}));
+ const rs=shRefunds.filter(r=>String(r.savingsAccNumber||'').trim()===no&&(mode!=='month'||!month||String(r.refundDate||'').slice(0,7)===month)).map(r=>({...r,_typ:'উত্তোলন/ফেরত'}));
+ return ds.concat(rs).sort((a,b)=>String(a.date||a.refundDate||'').localeCompare(String(b.date||b.refundDate||'')));
+}
+function shRender(){
+ const info=document.getElementById('shMemberInfo'), box=document.getElementById('shCards');if(!info||!box)return;
+ if(!shAccounts.length){info.innerHTML='';box.innerHTML='<p>খুঁজুন করে সদস্য বা হিসাব নির্বাচন করুন।</p>';return;}
+ const mode=document.getElementById('shPeriodMode')?.value||'all',month=document.getElementById('shMonth')?.value||'';
+ const visible=shAccounts.filter(r=>mode!=='month'||!month||shTx(shNo(r)).length);
+ const deposited=shAccounts.reduce((s,r)=>s+shDeposits.filter(t=>String(t.accountNumber||'').trim()===shNo(r)).reduce((v,t)=>v+shN(t.totalAmount),0),0);
+ const principal=shRefunds.reduce((s,r)=>s+shN(r.withdrawAmount!==undefined?r.withdrawAmount:r.principalAmount),0);
+ const paidBack=shRefunds.reduce((s,r)=>s+shN(r.totalRefund),0);
+ const balance=shAccounts.reduce((s,r)=>s+shN(r.paidAmount),0);
+ const closed=shAccounts.filter(r=>String(r.status||'').toLowerCase()==='closed').length;
+ info.innerHTML=`<div style="background:white;padding:14px;border:1px solid #cbd5e1;border-radius:9px;margin-bottom:12px">
+ <b>নাম:</b> ${shEsc(shMember?.name)} | <b>সদস্য হিসাব নম্বর:</b> ${shEsc(shMember?.accNumber)} | <b>জাতীয় পরিচয়পত্র নম্বর:</b> ${shEsc(shMember?.nid)} | <b>শাখা:</b> ${shEsc(shMember?.branch)}
+ <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:12px">
+ ${[['মোট হিসাব',shAccounts.length+' টি'],['মোট জমা',shMoney(deposited)+' টাকা'],['উত্তোলিত মূলধন',shMoney(principal)+' টাকা'],['মুনাফাসহ মোট ফেরত',shMoney(paidBack)+' টাকা'],['বর্তমান অবশিষ্ট',shMoney(balance)+' টাকা'],['বন্ধ হিসাব',closed+' টি']].map(x=>`<div style="background:#eff6ff;padding:10px;border-radius:7px"><small>${x[0]}</small><b style="display:block">${x[1]}</b></div>`).join('')}
+ </div></div>`;
+ if(!visible.length){box.innerHTML='<p>নির্বাচিত মাসে কোনো জমা বা টাকা উত্তোলনের তথ্য পাওয়া যায়নি।</p>';return;}
+ box.innerHTML=visible.map((r,ix)=>{
+  const no=shNo(r), tx=shTx(no), isবন্ধ=String(r.status||'').toLowerCase()==='closed';
+  const dep=shDeposits.filter(t=>String(t.accountNumber||'').trim()===no).reduce((s,t)=>s+shN(t.totalAmount),0);
+  const ref=shRefunds.filter(t=>String(t.savingsAccNumber||'').trim()===no);
+  const prin=ref.reduce((s,t)=>s+shN(t.withdrawAmount!==undefined?t.withdrawAmount:t.principalAmount),0);
+  const total=ref.reduce((s,t)=>s+shN(t.totalRefund),0);
+  const rows=tx.length?tx.map((t,i)=>{const w=t._typ!=='জমা',date=w?t.refundDate:t.date,amount=w?shN(t.totalRefund):shN(t.totalAmount),name=w?t.refundedByUserName:t.collectedByUserName,id=w?t.refundedByUserId:t.collectedByUserId;
+   const desc=w?`মূলধন ${shMoney(t.principalAmount)} + মুনাফা ${shMoney(t.profitPaid)} - কর্তন ${shMoney(t.deductionAmount)}`:'সঞ্চয় জমা';
+   return `<tr><td>${i+1}</td><td>${shEsc(shDate(date))}</td><td>${shEsc(shTime(t.createdAt))}</td><td>${shEsc(t.txnNumber||t.id||'-')}</td><td>${t._typ}</td><td>${shMoney(amount)} টাকা</td><td>${shEsc(desc)}</td><td>${shEsc(name||'-')}</td><td>${shEsc(id||'-')}</td></tr>`;
+  }).join(''):'<tr><td colspan="9">কোনো ট্রানজেকশন নেই।</td></tr>';
+  return `<section style="background:white;border:1px solid #cbd5e1;border-radius:9px;margin:12px 0;overflow:hidden">
+  <div style="background:#eaf2ff;padding:12px;font-weight:bold">${shEsc(r.savingsType||'সঞ্চয়/DPS')} — হিসাব নং: ${shEsc(no)}
+  <span style="float:right;color:${isবন্ধ?'#991b1b':'#166534'}">${isবন্ধ?'বন্ধ (বন্ধ)':'চালু (চালু)'}</span></div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;padding:12px">
+  <div>খোলার তারিখ: <b>${shEsc(shDate(r.date))}</b></div><div>মোট জমা: <b>${shMoney(dep)} টাকা</b></div>
+  <div>উত্তোলিত মূলধন: <b>${shMoney(prin)} টাকা</b></div><div>মুনাফাসহ ফেরত: <b>${shMoney(total)} টাকা</b></div>
+  <div>অবশিষ্ট: <b>${shMoney(r.paidAmount)} টাকা</b></div><div>বন্ধের তারিখ: <b>${shEsc(shDate(r.closedDate))}</b></div></div>
+  <div style="overflow-x:auto;padding:0 10px 12px"><table style="width:100%;min-width:900px;border-collapse:collapse;font-size:12px">
+  <thead><tr>${['#','তারিখ','সময়','লেনদেন নম্বর','ধরন','টাকা','বিবরণ','ব্যবহারকারীর নাম','ব্যবহারকারীর আইডি'].map(x=>`<th style="border:1px solid #cbd5e1;padding:6px;background:#e3f2fd">${x}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div></section>`;
+ }).join('');
+}
+function shPrint(){
+ if(!shAccounts.length){alert('প্রথমে খুঁজুন।');return;}shRender();
+ const info=document.getElementById('shMemberInfo'),cards=document.getElementById('shCards');
+ const w=window.open('','_blank','width=1200,height=900');if(!w){alert('ব্রাউজারে নতুন উইন্ডো খোলার অনুমতি দিন।');return;}
+ w.document.write(`<!doctype html><html lang="bn"><meta charset="UTF-8"><title>সঞ্চয়/DPS লেনদেনের ইতিহাস</title><style>body{font-family:Arial;padding:16px}table{width:100%;border-collapse:collapse;font-size:11px}th,td{border:1px solid #bbb;padding:5px;text-align:left}section{break-inside:avoid;margin-bottom:12px}</style><body><h2>সঞ্চয় ও DPS লেনদেনের ইতিহাস</h2><p>প্রতিবেদন প্রস্তুতকারী: ${shEsc(document.getElementById('shUserName')?.value)} (আইডি: ${shEsc(document.getElementById('shUserId')?.value)}) | শাখা: ${shEsc(document.getElementById('shBranch')?.value)} | তারিখ: ${shEsc(document.getElementById('shReportDate')?.value)}</p>${info.innerHTML}${cards.innerHTML}<script>window.onload=()=>window.print();<\/script></body></html>`);w.document.close();
+}
+function shClear(){
+ shAccounts=[];shDeposits=[];shRefunds=[];shMember=null;
+ const i=document.getElementById('shSearchInput');if(i)i.value='';
+ const a=document.getElementById('shMemberInfo'),b=document.getElementById('shCards');if(a)a.innerHTML='';if(b)b.innerHTML='';
+}
         //=========================================================================
         // লোন ব্যবস্থাপনা: লোন আবেদন (Loan-1)
         // =========================================================================
