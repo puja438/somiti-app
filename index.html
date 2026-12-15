@@ -6136,16 +6136,83 @@ if (Array.isArray(hrCareerApplicationsList) && hrCareerApplicationsList.some(ite
           crRenderLists();
         }
         function crRemoveItem(key,index){crItems[key].splice(index,1);crRenderLists();}
-        function crRenderLists(){
-          const names={loan:'ঋণ',savings:'সঞ্চয়',deposit:'ডিপোজিট',admission:'ভর্তি ফি',insurance:'বীমা',other:'অন্যান্য'};
-          Object.keys(crItems).forEach(key=>{
-            const host=document.getElementById('crList_'+key);if(!host)return;
-            if(!crItems[key].length){host.innerHTML='<div style="color:#94a3b8;font-size:13px;padding:7px">এখনও কোনো আইটেম যোগ করা হয়নি।</div>';return;}
-            host.innerHTML='<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr style="background:#f1f5f9"><th style="padding:7px;text-align:left">ধরন / বিবরণ</th><th style="padding:7px;text-align:right">টাকা (৳)</th><th style="padding:7px">অ্যাকশন</th></tr></thead><tbody>'+crItems[key].map((x,i)=>'<tr><td style="padding:7px;border-bottom:1px solid #e2e8f0">'+crEsc(x.type)+'</td><td style="padding:7px;text-align:right;border-bottom:1px solid #e2e8f0">'+crMoney(x.amount)+'</td><td style="padding:7px;text-align:center;border-bottom:1px solid #e2e8f0"><button onclick="crRemoveItem(\x27'+key+'\x27,'+i+')"style="color:#b91c1c">বাদ</button></td></tr>').join('')+'</tbody></table></div>';
-          });
-          const total=crGrand();const out=document.getElementById('crGrandTotal');if(out)out.innerText=crMoney(total);
-          Object.keys(crItems).forEach(key=>{const sum=document.getElementById('crSubtotal_'+key);if(sum)sum.innerText=crMoney(crSum(key));});
-        }
+       
+function crRenderLists(){
+  Object.keys(crItems).forEach(key=>{
+    const host=document.getElementById('crList_'+key);
+    if(!host)return;
+
+    if(!crItems[key].length){
+      host.innerHTML='<div style="color:#94a3b8;font-size:13px;padding:7px">এখনও কোনো আইটেম যোগ করা হয়নি।</div>';
+      return;
+    }
+
+    let rows='';
+
+    // ঋণ, সঞ্চয় ও ডিপোজিটের একই ধরনের টাকা একত্র করা
+    if(['loan','savings','deposit'].includes(key)){
+      const grouped={};
+
+      crItems[key].forEach(x=>{
+        const type=String(x.type||'অন্যান্য');
+        grouped[type]=(grouped[type]||0)+(Number(x.amount)||0);
+      });
+
+      rows=Object.keys(grouped).map(type=>`
+        <tr>
+          <td style="padding:8px;border-bottom:1px solid #e2e8f0">
+            ${crEsc(type)}
+          </td>
+          <td style="padding:8px;text-align:right;border-bottom:1px solid #e2e8f0">
+            ৳ ${crMoney(grouped[type])}
+          </td>
+        </tr>
+      `).join('');
+
+    }else{
+      // ভর্তি ফি, বীমা ও অন্যান্য আগের মতো আলাদা থাকবে
+      rows=crItems[key].map((x,i)=>`
+        <tr>
+          <td style="padding:8px;border-bottom:1px solid #e2e8f0">
+            ${crEsc(x.type)}
+          </td>
+          <td style="padding:8px;text-align:right;border-bottom:1px solid #e2e8f0">
+            ৳ ${crMoney(x.amount)}
+          </td>
+          <td style="padding:8px;text-align:center;border-bottom:1px solid #e2e8f0">
+            <button onclick="crRemoveItem('${key}',${i})" style="color:#b91c1c">বাদ</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    const manual=!['loan','savings','deposit'].includes(key);
+
+    host.innerHTML=`
+      <div style="overflow-x:auto">
+        <table style="width:100%;border-collapse:collapse;font-size:13px">
+          <thead>
+            <tr style="background:#f1f5f9">
+              <th style="padding:8px;text-align:left">কালেকশনের ধরন</th>
+              <th style="padding:8px;text-align:right">মোট কালেকশন</th>
+              ${manual?'<th style="padding:8px">অ্যাকশন</th>':''}
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+  });
+
+  const total=crGrand();
+  const out=document.getElementById('crGrandTotal');
+  if(out)out.innerText=crMoney(total);
+
+  Object.keys(crItems).forEach(key=>{
+    const sum=document.getElementById('crSubtotal_'+key);
+    if(sum)sum.innerText=crMoney(crSum(key));
+  });
+}
+
         function crShowTarget(u){
           const box=document.getElementById('crTargetUserCard');if(!box)return;
           if(!u){box.innerHTML='ইউজার আইডি দিয়ে সার্চ করলে তথ্য এখানে দেখা যাবে।';return;}
