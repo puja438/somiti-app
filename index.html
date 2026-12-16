@@ -543,8 +543,7 @@
         async function loadSubModuleContent(moduleKey, moduleTitle, isRestoring = false) {
             const loggedUserId = localStorage.getItem('loggedUserId');
 
-            const loggedUserRole = String(localStorage.getItem('loggedUserRole') || '').trim().toLowerCase();
-            const isAdminRole = loggedUserRole === 'admin';
+            const isAdminRole = await verifyCurrentUserAdminRole();
             if(loggedUserId !== 'admin' && !(isAdminRole && moduleKey === 'Settings-2')) {
                 try {
                     const permDocRef = window.doc(window.db, "user_permissions", loggedUserId);
@@ -14751,6 +14750,18 @@ async function dueCollectSelected() {
         // =========================================================================
         // HR-permission (Settings-2)
         // =========================================================================
+        async function verifyCurrentUserAdminRole() {
+            const currentId=String(localStorage.getItem('loggedUserId')||'').trim();
+            if(!currentId)return false;
+            if(currentId==='admin')return String(localStorage.getItem('loggedUserRole')||'').trim().toLowerCase()==='admin';
+            try {
+                const direct=await window.getDoc(window.doc(window.db,'app_users',currentId));
+                if(direct.exists())return String((direct.data()||{}).role||'').trim().toLowerCase()==='admin';
+                const users=await window.getDocs(window.collection(window.db,'app_users'));
+                let isAdmin=false;users.forEach(d=>{const u=d.data()||{};if(String(u.code||'').trim()===currentId&&String(u.role||'').trim().toLowerCase()==='admin')isAdmin=true;});
+                return isAdmin;
+            } catch(e) { console.error(e); return false; }
+        }
         function isCurrentUserAdminRole() { return String(localStorage.getItem('loggedUserRole') || '').trim().toLowerCase() === 'admin'; }
 
         function renderHRPermissionUI(container) {
@@ -14841,7 +14852,7 @@ async function dueCollectSelected() {
         let activeSearchedUserCode = "";
 
         async function searchUserForPermission() {
-            if(!isCurrentUserAdminRole()) { alert('শুধুমাত্র Admin রোলের ইউজার পারমিশন দিতে পারবেন।'); return; }
+            if(!(await verifyCurrentUserAdminRole())) { alert('শুধুমাত্র Admin রোলের ইউজার পারমিশন দিতে পারবেন।'); return; }
             const queryKey = document.getElementById('searchUserKey').value.trim();
             if(!queryKey) { alert('অনুগ্রহ করে ইউজার আইডি বা কোড লিখুন!'); return; }
             
@@ -14888,7 +14899,7 @@ async function dueCollectSelected() {
         }
 
         async function saveUserSubPermissions() {
-            if(!isCurrentUserAdminRole()) { alert('শুধুমাত্র Admin রোলের ইউজার পারমিশন পরিবর্তন করতে পারবেন।'); return; }
+            if(!(await verifyCurrentUserAdminRole())) { alert('শুধুমাত্র Admin রোলের ইউজার পারমিশন পরিবর্তন করতে পারবেন।'); return; }
             if(!activeSearchedUserCode) { alert('কোনো ইউজার সিলেক্ট করা নেই!'); return; }
             
             const checkboxes = document.querySelectorAll('.sub-perm-box:checked');
@@ -14899,7 +14910,10 @@ async function dueCollectSelected() {
                 await window.setDoc(window.doc(window.db, "user_permissions", activeSearchedUserCode), {
                     userCode: activeSearchedUserCode,
                     allowedSubModules: allowedSubModules,
-                    updatedAt: new Date().toISOString()
+                    updatedAt: new Date().toISOString(),
+                    updatedByUserId: String(localStorage.getItem('loggedUserId')||''),
+                    updatedByUserName: String(localStorage.getItem('loggedUserName')||''),
+                    updatedByRole: 'Admin'
                 });
                 alert('ইউজারের সাব-মডিউল পারমিশন সফলভাবে সংরক্ষণ ও আপডেট করা হয়েছে!');
             } catch(e) {
