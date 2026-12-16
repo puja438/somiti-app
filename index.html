@@ -6435,7 +6435,7 @@ function crInputBlock(label,key,extra){
           try{if(u.userId&&u.userId!=='admin'){const x=await window.getDoc(window.doc(window.db,'app_users',u.userId));if(x.exists())profile=Object.assign({},x.data()||{},profile);}}catch(e){console.warn(e);}
           let branchCode='',branchName=String(profile.branch||u.branch||'').trim();
           try{const bs=await window.getDocs(window.collection(window.db,'branches'));bs.forEach(d=>{const b=d.data()||{},code=String(b.code||d.id),name=String(b.name||'');if(!branchCode&&(code===branchName||name===branchName)){branchCode=code;branchName=name||branchName;}});}catch(e){console.warn(e);}
-          const userCode=String(profile.code||u.userId||'').trim();let allowed=u.userId==='admin';
+          const userCode=String(profile.code||u.userId||'').trim();let allowed=await verifyCurrentUserAdminRole();
           if(!allowed&&userCode){try{const p=await window.getDoc(window.doc(window.db,'user_permissions',userCode));allowed=p.exists()&&(p.data().allowedSubModules||[]).includes('Branch-Cash-Receive');}catch(e){console.warn(e);}}
           return {u,profile,branchCode,branchName,userCode,allowed};
         }
