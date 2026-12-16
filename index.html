@@ -6450,7 +6450,7 @@ function crInputBlock(label,key,extra){
             const branchCollection=window.collection(window.db,'cash_disbursements');
             const scopedQueries=[];
             if(ctx.branchCode)scopedQueries.push(window.query(branchCollection,window.where('recipientBranchCode','==',ctx.branchCode)));
-            if(ctx.branchName)scopedQueries.push(window.query(branchCollection,window.where('recipientBranch','==',ctx.branchName)));
+            else if(ctx.branchName)scopedQueries.push(window.query(branchCollection,window.where('recipientBranch','==',ctx.branchName)));
             if(!scopedQueries.length)throw new Error('আপনার লগইন প্রোফাইলে ব্রাঞ্চ নির্ধারিত নেই।');
             for(const scopedQuery of scopedQueries){const snap=await window.getDocs(scopedQuery);snap.forEach(d=>{if(seen.has(d.id))return;seen.add(d.id);const r=Object.assign({id:d.id},d.data()||{});if(r.recipientType==='branch'&&r.status==='Pending')crBranchTransfers.push(r);});}
             crBranchTransfers.sort((a,b)=>String(a.date||'').localeCompare(String(b.date||''))||String(a.time||'').localeCompare(String(b.time||'')));
@@ -14846,12 +14846,16 @@ async function dueCollectSelected() {
             if(!queryKey) { alert('অনুগ্রহ করে ইউজার আইডি বা কোড লিখুন!'); return; }
             
             try {
-                const docRef = window.doc(window.db, "app_users", queryKey);
-                const docSnap = await window.getDoc(docRef);
+                let docSnap = await window.getDoc(window.doc(window.db, "app_users", queryKey));
+                let userData = docSnap.exists() ? docSnap.data() : null;
+                let resolvedUserId = docSnap.exists() ? docSnap.id : '';
+                if(!docSnap.exists()) {
+                    const allUsers = await window.getDocs(window.collection(window.db, 'app_users'));
+                    allUsers.forEach(d => { const data=d.data()||{}; if(!userData && String(data.code||'').trim().toLowerCase()===queryKey.toLowerCase()){ userData=data; resolvedUserId=d.id; } });
+                }
 
-                if(docSnap.exists()) {
-                    const userData = docSnap.data();
-                    activeSearchedUserCode = userData.code;
+                if(userData) {
+                    activeSearchedUserCode = String(userData.code || resolvedUserId || queryKey).trim();
                     document.getElementById('dispUName').innerText = userData.name || "নাম পাওয়া যায়নি";
                     document.getElementById('dispUDesig').innerText = userData.designation || "পদবী পাওয়া যায়নি";
                     
