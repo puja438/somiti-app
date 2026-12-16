@@ -6474,7 +6474,7 @@ function crInputBlock(label,key,extra){
         function cdTypeOptions(){
             return cdTarget?.kind==='branch'
               ? '<option value="ঋণ বাবদ">ঋণ বাবদ</option><option value="সঞ্চয় বাবদ">সঞ্চয় বাবদ</option><option value="অন্যান্য">অন্যান্য</option>'
-              : '<optgroup label="ঋণ বিতরণ"><option>দৈনিক ঋণ</option><option>সাপ্তাহিক ঋণ</option><option>মাসিক ঋণ</option><option>মাসিক ইন্টারেস্ট</option></optgroup><optgroup label="সঞ্চয় ফেরত"><option>দৈনিক সঞ্চয়</option><option>সাপ্তাহিক সঞ্চয়</option><option>মাসিক ডিপিএস</option><option>ডিপিএস ডিপোজিটের মূলধন</option><option>ডিপিএস ডিপোজিটের মুনাফা</option></optgroup>';
+              : '<optgroup label="ঋণ বিতরণ"><option>দৈনিক ঋণ</option><option>সাপ্তাহিক ঋণ</option><option>মাসিক ঋণ</option><option>মাসিক ইন্টারেস্ট</option></optgroup><optgroup label="সঞ্চয় ফেরত"><option>দৈনিক সঞ্চয়</option><option>সাপ্তাহিক সঞ্চয়</option><option>মাসিক ডিপিএস</option><option>ডিপিএস ডিপোজিটের মূলধন</option><option>ডিপিএস ডিপোজিটের মুনাফা</option></optgroup><option>অন্যান্য</option>';
         }
         function cdUpdateFields(){
             const type=document.getElementById('cdType')?.value||'';
