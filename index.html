@@ -543,7 +543,9 @@
         async function loadSubModuleContent(moduleKey, moduleTitle, isRestoring = false) {
             const loggedUserId = localStorage.getItem('loggedUserId');
 
-            if(loggedUserId !== 'admin') {
+            const loggedUserRole = String(localStorage.getItem('loggedUserRole') || '').trim().toLowerCase();
+            const isAdminRole = loggedUserRole === 'admin';
+            if(loggedUserId !== 'admin' && !(isAdminRole && moduleKey === 'Settings-2')) {
                 try {
                     const permDocRef = window.doc(window.db, "user_permissions", loggedUserId);
                     const permSnap = await window.getDoc(permDocRef);
@@ -6443,8 +6445,14 @@ function crInputBlock(label,key,extra){
           try{
             const ctx=await crBranchReceiverContext();
             if(!ctx.allowed){host.innerHTML='<p style="color:#b45309">আপনার ব্রাঞ্চের ক্যাশ গ্রহণ নিশ্চিত করার অনুমতি নেই। অ্যাডমিনের কাছ থেকে “ব্রাঞ্চ ক্যাশ গ্রহণ নিশ্চিত করার অনুমতি” নিন।</p>';return;}
-            const snap=await window.getDocs(window.collection(window.db,'cash_disbursements'));crBranchTransfers=[];
-            snap.forEach(d=>{const r=Object.assign({id:d.id},d.data()||{}),code=String(r.recipientBranchCode||r.recipientId||'').trim(),name=String(r.recipientBranch||r.recipientName||'').trim();if(r.recipientType==='branch'&&r.status==='Pending'&&((ctx.branchCode&&code===ctx.branchCode)||(ctx.branchName&&name===ctx.branchName)))crBranchTransfers.push(r);});
+            crBranchTransfers=[];const seen=new Set();
+            // Query only the signed-in user's own branch; never download other branches' transfers.
+            const branchCollection=window.collection(window.db,'cash_disbursements');
+            const scopedQueries=[];
+            if(ctx.branchCode)scopedQueries.push(window.query(branchCollection,window.where('recipientBranchCode','==',ctx.branchCode)));
+            if(ctx.branchName)scopedQueries.push(window.query(branchCollection,window.where('recipientBranch','==',ctx.branchName)));
+            if(!scopedQueries.length)throw new Error('আপনার লগইন প্রোফাইলে ব্রাঞ্চ নির্ধারিত নেই।');
+            for(const scopedQuery of scopedQueries){const snap=await window.getDocs(scopedQuery);snap.forEach(d=>{if(seen.has(d.id))return;seen.add(d.id);const r=Object.assign({id:d.id},d.data()||{});if(r.recipientType==='branch'&&r.status==='Pending')crBranchTransfers.push(r);});}
             crBranchTransfers.sort((a,b)=>String(a.date||'').localeCompare(String(b.date||''))||String(a.time||'').localeCompare(String(b.time||'')));
             if(!crBranchTransfers.length){host.innerHTML='<p>আপনার ব্রাঞ্চের জন্য কোনো অপেক্ষমাণ ক্যাশ ট্রান্সফার নেই।</p>';return;}
             host.innerHTML='<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr><th>তারিখ/সময়</th><th>প্রেরক ব্রাঞ্চ</th><th>খাত/বিবরণ</th><th>পরিমাণ</th><th>বিতরণকারী</th><th>অ্যাকশন</th></tr></thead><tbody>'+crBranchTransfers.map(r=>'<tr><td>'+crEsc(r.date)+'<br>'+crEsc(r.time)+'</td><td>'+crEsc(r.distributorBranch||'-')+'</td><td>'+crEsc(r.category)+' '+crEsc(r.description||'')+'</td><td>৳ '+crMoney(r.totalAmount)+'</td><td>'+crEsc(r.distributorUserName)+' ('+crEsc(r.distributorUserId)+')</td><td><button onclick="crConfirmBranchTransfer(\''+crEsc(r.id)+'\')" style="background:#15803d;color:white;border:0;padding:8px 10px;border-radius:6px">গ্রহণ নিশ্চিত করুন</button></td></tr>').join('')+'</tbody></table></div>';
@@ -6569,7 +6577,10 @@ function crInputBlock(label,key,extra){
             if(!confirm('সর্বমোট ৳ '+cdMoney(total)+' ক্যাশ বিতরণ সেভ করবেন?'))return;
             const btn=document.getElementById('cdSaveBtn');btn.disabled=true;btn.innerText='সেভ হচ্ছে...';
             try{
-                await window.addDoc(window.collection(window.db,'cash_disbursements'),{
+                const transferRef=window.doc(window.collection(window.db,'cash_disbursements'));
+                const transactionNumber='CD-'+transferRef.id.toUpperCase();
+                await window.setDoc(transferRef,{
+                    transactionNumber,
                     date,time,createdAt:new Date().toISOString(),recipientType:cdTarget.kind,
                     recipientId:String(cdTarget.code||cdTarget.id||''),recipientName:String(cdTarget.name||''),
                     recipientBranch:String(cdTarget.kind==='branch'?(cdTarget.name||''):(cdTarget.branch||'')),recipientBranchCode:cdTarget.kind==='branch'?String(cdTarget.code||cdTarget.id||''):'',recipientProfile:cdTarget,
@@ -6577,7 +6588,7 @@ function crInputBlock(label,key,extra){
                     distributorUserId:String(actor.userId||''),distributorUserName:String(actor.userName||''),
                     distributorBranch:String(actor.branch||''),distributorRole:String(localStorage.getItem('loggedUserRole')||''),status:cdTarget.kind==='branch'?'Pending':'Completed'
                 });
-                document.getElementById('cdSaveResult').innerHTML='<p style="padding:12px;background:#ecfdf5;border-radius:8px">ক্যাশ বিতরণ সেভ হয়েছে। মূল টাকা ৳ '+cdMoney(amount)+' | ইন্টারেস্ট ৳ '+cdMoney(interest)+' | সর্বমোট ৳ '+cdMoney(total)+'</p>';
+                document.getElementById('cdSaveResult').innerHTML='<p style="padding:12px;background:#ecfdf5;border-radius:8px">ক্যাশ বিতরণ সেভ হয়েছে। ট্রানজ্যাকশন আইডি: <b>'+cdEsc(transactionNumber)+'</b><br>মূল টাকা ৳ '+cdMoney(amount)+' | ইন্টারেস্ট ৳ '+cdMoney(interest)+' | সর্বমোট ৳ '+cdMoney(total)+'</p>';
                 ['cdAmount','cdInterest','cdDescription','cdNote'].forEach(id=>document.getElementById(id).value='');cdCalcTotal();await cdLoadHistory();
             }catch(e){console.error(e);alert('সেভ করতে সমস্যা হয়েছে: '+(e.message||''));}
             finally{btn.disabled=false;btn.innerText='💾 ক্যাশ বিতরণ সেভ করুন';}
@@ -14740,7 +14751,10 @@ async function dueCollectSelected() {
         // =========================================================================
         // HR-permission (Settings-2)
         // =========================================================================
+        function isCurrentUserAdminRole() { return String(localStorage.getItem('loggedUserRole') || '').trim().toLowerCase() === 'admin'; }
+
         function renderHRPermissionUI(container) {
+            if(!isCurrentUserAdminRole()) { container.innerHTML = '<p style="padding:18px;color:#b91c1c;background:#fef2f2;border-radius:8px">শুধুমাত্র Admin রোলের ইউজার HR-permission পরিচালনা করতে পারবেন।</p>'; return; }
             container.innerHTML = `
                 <div style="background: #f8fafc; padding: 20px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 25px;">
                     <h3 style="margin-top:0; color: #1e3c72;">HR-permission (সাব-মডিউল পারমিশন ম্যানেজমেন্ট)</h3>
@@ -14756,7 +14770,8 @@ async function dueCollectSelected() {
                     </div>
 
                     <div id="subModulePermissionSection" style="display:none;">
-                        <h4 style="color: #1e3c72; border-bottom: 2px solid #cbd5e1; padding-bottom: 8px; margin-bottom: 15px;">টোটাল ৪১টি সাব-মডিউল পারমিশন লিস্ট</h4>
+                        <h4 style="color: #1e3c72; border-bottom: 2px solid #cbd5e1; padding-bottom: 8px; margin-bottom: 8px;">টোটাল ৪১টি সাব-মডিউল পারমিশন লিস্ট</h4>
+                        <p style="background:#ecfdf5;color:#166534;padding:10px;border-radius:7px;font-size:13px">ব্রাঞ্চ ক্যাশ গ্রহণের অনুমতি দিতে: ইউজার আইডি/কোড সার্চ করুন → “ব্রাঞ্চ ক্যাশ গ্রহণ নিশ্চিত করার অনুমতি” টিক দিন → “পারমিশন সেভ বা আপডেট করুন” চাপুন। এই HR-permission পেজটি শুধুমাত্র Admin রোল ব্যবহার করতে পারবেন।</p>
                         <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-bottom: 20px; background: white; padding: 20px; border-radius: 8px; border: 1px solid #cbd5e1; max-height: 400px; overflow-y: auto;">
                             <!-- হোম মডিউল (৬টি) -->
                             <label><input type="checkbox" class="sub-perm-box" value="Home-1"> হোম ১: প্রতিষ্ঠান ও ব্যানার পরিবর্তন</label>
@@ -14826,6 +14841,7 @@ async function dueCollectSelected() {
         let activeSearchedUserCode = "";
 
         async function searchUserForPermission() {
+            if(!isCurrentUserAdminRole()) { alert('শুধুমাত্র Admin রোলের ইউজার পারমিশন দিতে পারবেন।'); return; }
             const queryKey = document.getElementById('searchUserKey').value.trim();
             if(!queryKey) { alert('অনুগ্রহ করে ইউজার আইডি বা কোড লিখুন!'); return; }
             
@@ -14868,6 +14884,7 @@ async function dueCollectSelected() {
         }
 
         async function saveUserSubPermissions() {
+            if(!isCurrentUserAdminRole()) { alert('শুধুমাত্র Admin রোলের ইউজার পারমিশন পরিবর্তন করতে পারবেন।'); return; }
             if(!activeSearchedUserCode) { alert('কোনো ইউজার সিলেক্ট করা নেই!'); return; }
             
             const checkboxes = document.querySelectorAll('.sub-perm-box:checked');
