@@ -590,7 +590,7 @@
             } else if (moduleKey === 'Settings-1') {
                 renderUserSetupUI(formArea);
             } else if (moduleKey === 'Settings-2') {
-                renderHRPermissionUI(formArea);
+                await renderHRPermissionUI(formArea);
             } else if (moduleKey === 'Settings-3') {
                 renderBranchManagementUI(formArea);
           } else if (moduleKey === 'Member-1') {
@@ -14757,19 +14757,21 @@ async function dueCollectSelected() {
         async function verifyCurrentUserAdminRole() {
             const currentId=String(localStorage.getItem('loggedUserId')||'').trim();
             if(!currentId)return false;
-            if(currentId==='admin')return String(localStorage.getItem('loggedUserRole')||'').trim().toLowerCase()==='admin';
             try {
                 const direct=await window.getDoc(window.doc(window.db,'app_users',currentId));
                 if(direct.exists())return String((direct.data()||{}).role||'').trim().toLowerCase()==='admin';
                 const users=await window.getDocs(window.collection(window.db,'app_users'));
                 let isAdmin=false;users.forEach(d=>{const u=d.data()||{};if(String(u.code||'').trim()===currentId&&String(u.role||'').trim().toLowerCase()==='admin')isAdmin=true;});
-                return isAdmin;
-            } catch(e) { console.error(e); return false; }
+                if(isAdmin)return true;
+                // Legacy built-in admin account may not have an app_users document.
+                return currentId==='admin' && String(localStorage.getItem('loggedUserRole')||'').trim().toLowerCase()==='admin';
+            } catch(e) { console.error(e); return currentId==='admin' && String(localStorage.getItem('loggedUserRole')||'').trim().toLowerCase()==='admin'; }
         }
         function isCurrentUserAdminRole() { return String(localStorage.getItem('loggedUserRole') || '').trim().toLowerCase() === 'admin'; }
 
-        function renderHRPermissionUI(container) {
-            if(!isCurrentUserAdminRole()) { container.innerHTML = '<p style="padding:18px;color:#b91c1c;background:#fef2f2;border-radius:8px">শুধুমাত্র Admin রোলের ইউজার HR-permission পরিচালনা করতে পারবেন।</p>'; return; }
+        async function renderHRPermissionUI(container) {
+            container.innerHTML = '<p style="padding:18px;color:#475569">Admin অনুমতি যাচাই হচ্ছে...</p>';
+            if(!(await verifyCurrentUserAdminRole())) { container.innerHTML = '<p style="padding:18px;color:#b91c1c;background:#fef2f2;border-radius:8px">শুধুমাত্র Admin রোলের ইউজার HR-permission পরিচালনা করতে পারবেন।</p>'; return; }
             container.innerHTML = `
                 <div style="background: #f8fafc; padding: 20px; border-radius: 12px; border: 1px solid #cbd5e1; margin-bottom: 25px;">
                     <h3 style="margin-top:0; color: #1e3c72;">HR-permission (সাব-মডিউল পারমিশন ম্যানেজমেন্ট)</h3>
