@@ -6451,10 +6451,10 @@ function crInputBlock(label,key,extra){
             if(ctx.branchCode)scopedQueries.push(window.query(branchCollection,window.where('recipientBranchCode','==',ctx.branchCode)));
             else if(ctx.branchName)scopedQueries.push(window.query(branchCollection,window.where('recipientBranch','==',ctx.branchName)));
             if(!scopedQueries.length)throw new Error('আপনার লগইন প্রোফাইলে ব্রাঞ্চ নির্ধারিত নেই।');
-            for(const scopedQuery of scopedQueries){const snap=await window.getDocs(scopedQuery);snap.forEach(d=>{if(seen.has(d.id))return;seen.add(d.id);const r=Object.assign({id:d.id},d.data()||{});if(r.recipientType==='branch'&&r.status==='Pending')crBranchTransfers.push(r);});}
+            for(const scopedQuery of scopedQueries){const snap=await window.getDocs(scopedQuery);snap.forEach(d=>{if(seen.has(d.id))return;seen.add(d.id);const r=Object.assign({id:d.id},d.data()||{});if(r.recipientType==='branch'&&(r.status==='Pending'||r.status==='Received'))crBranchTransfers.push(r);});}
             crBranchTransfers.sort((a,b)=>String(a.date||'').localeCompare(String(b.date||''))||String(a.time||'').localeCompare(String(b.time||'')));
             if(!crBranchTransfers.length){host.innerHTML='<p>আপনার ব্রাঞ্চের জন্য কোনো অপেক্ষমাণ ক্যাশ ট্রান্সফার নেই।</p>';return;}
-            host.innerHTML='<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr><th>তারিখ/সময়</th><th>প্রেরক ব্রাঞ্চ</th><th>খাত/বিবরণ</th><th>পরিমাণ</th><th>বিতরণকারী</th><th>অ্যাকশন</th></tr></thead><tbody>'+crBranchTransfers.map(r=>'<tr><td>'+crEsc(r.date)+'<br>'+crEsc(r.time)+'</td><td>'+crEsc(r.distributorBranch||'-')+'</td><td>'+crEsc(r.category)+' '+crEsc(r.description||'')+'</td><td>৳ '+crMoney(r.totalAmount)+'</td><td>'+crEsc(r.distributorUserName)+' ('+crEsc(r.distributorUserId)+')</td><td><button onclick="crConfirmBranchTransfer(\''+crEsc(r.id)+'\')" style="background:#15803d;color:white;border:0;padding:8px 10px;border-radius:6px">গ্রহণ নিশ্চিত করুন</button></td></tr>').join('')+'</tbody></table></div>';
+            host.innerHTML='<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr><th>তারিখ/সময়</th><th>প্রেরক ব্রাঞ্চ</th><th>খাত/বিবরণ</th><th>পরিমাণ</th><th>বিতরণকারী</th><th>অবস্থা</th><th>অ্যাকশন</th></tr></thead><tbody>'+crBranchTransfers.map(r=>'<tr><td>'+crEsc(r.date)+'<br>'+crEsc(r.time)+'</td><td>'+crEsc(r.distributorBranch||'-')+'</td><td>'+crEsc(r.category)+' '+crEsc(r.description||'')+'</td><td>৳ '+crMoney(r.totalAmount)+'</td><td>'+crEsc(r.distributorUserName)+' ('+crEsc(r.distributorUserId)+')</td><td>'+crEsc(r.status==='Received'?'গ্রহণ সম্পন্ন':'অপেক্ষমাণ')+'</td><td>'+(r.status==='Pending'?'<button onclick="crConfirmBranchTransfer(\''+crEsc(r.id)+'\')" style="background:#15803d;color:white;border:0;padding:8px 10px;border-radius:6px">গ্রহণ নিশ্চিত করুন</button>':'-')+'</td></tr>').join('')+'</tbody></table></div>';
           }catch(e){console.error(e);host.innerHTML='ব্রাঞ্চ ট্রান্সফার লোড করা যায়নি: '+crEsc(e.message||'');}
         }
         async function crConfirmBranchTransfer(transferId){
@@ -6599,7 +6599,11 @@ function crInputBlock(label,key,extra){
             const date=document.getElementById('cdHistoryDate')?.value||cdToday(),host=document.getElementById('cdHistoryArea');if(!host)return;
             host.innerHTML='হিসাব লোড হচ্ছে...';
             try{
-                const snap=await window.getDocs(window.collection(window.db,'cash_disbursements'));cdHistory=[];
+                const actor=getActiveSomitiUserInfo();const isAdmin=await verifyCurrentUserAdminRole();
+                if(!isAdmin&&!String(actor.branch||'').trim())throw new Error('আপনার লগইন প্রোফাইলে ব্রাঞ্চ নির্ধারিত নেই।');
+                const historyCollection=window.collection(window.db,'cash_disbursements');
+                const historyQuery=isAdmin?historyCollection:window.query(historyCollection,window.where('distributorBranch','==',String(actor.branch).trim()));
+                const snap=await window.getDocs(historyQuery);cdHistory=[];
                 snap.forEach(d=>{const r=Object.assign({id:d.id},d.data()||{});if(String(r.date||'').slice(0,10)===date)cdHistory.push(r);});
                 cdHistory.sort((a,b)=>String(a.time||'').localeCompare(String(b.time||'')));
                 if(!cdHistory.length){host.innerHTML='এই তারিখে কোনো ক্যাশ বিতরণ নেই।';return;}
