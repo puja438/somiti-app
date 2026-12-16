@@ -614,7 +614,9 @@
                 await renderDepositHistoryUI(formArea);
              } else if (moduleKey === 'Report-1') {
                 await renderCashReceiveUI(formArea);
-             } else if (moduleKey === 'Savings-1') {
+                          } else if (moduleKey === 'Report-2') {
+                 await renderCashDistributionUI(formArea);
+} else if (moduleKey === 'Savings-1') {
                 await renderSavingsDpsUI(formArea);
              } else if (moduleKey === 'Savings-2') {
                 await renderSavingsSearchUpdateUI(formArea);
@@ -6460,6 +6462,127 @@ function crInputBlock(label,key,extra){
           ['crTargetUserId','crNote','crOtherDescription','crAmount_loan','crAmount_savings','crAmount_deposit','crAmount_admission','crAmount_insurance','crAmount_other'].forEach(id=>{const e=document.getElementById(id);if(e)e.value='';});
           cashReceiveTargetUser=null;crShowTarget(null);const m=document.getElementById('crSearchMessage');if(m)m.innerText='';const r=document.getElementById('crSaveResult');if(r)r.innerHTML='';crRenderLists();
         }
+
+        // =========================================================================
+        // ক্যাশ বিতরণ (Report-2)
+        // =========================================================================
+        let cdActor=null, cdTarget=null, cdHistory=[];
+        const cdEsc=v=>String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+        const cdMoney=v=>(Number(v)||0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});
+        const cdToday=()=>{const d=new Date();return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);};
+        const cdInterestTypes=['দৈনিক সঞ্চয়','সাপ্তাহিক সঞ্চয়','মাসিক ডিপিএস'];
+        function cdTypeOptions(){
+            return cdTarget?.kind==='branch'
+              ? '<option value="ঋণ বাবদ">ঋণ বাবদ</option><option value="সঞ্চয় বাবদ">সঞ্চয় বাবদ</option><option value="অন্যান্য">অন্যান্য</option>'
+              : '<optgroup label="ঋণ বিতরণ"><option>দৈনিক ঋণ</option><option>সাপ্তাহিক ঋণ</option><option>মাসিক ঋণ</option><option>মাসিক ইন্টারেস্ট</option></optgroup><optgroup label="সঞ্চয় ফেরত"><option>দৈনিক সঞ্চয়</option><option>সাপ্তাহিক সঞ্চয়</option><option>মাসিক ডিপিএস</option><option>ডিপিএস ডিপোজিটের মূলধন</option><option>ডিপিএস ডিপোজিটের মুনাফা</option></optgroup>';
+        }
+        function cdUpdateFields(){
+            const type=document.getElementById('cdType')?.value||'';
+            const iw=document.getElementById('cdInterestWrap');
+            if(iw)iw.style.display=cdTarget?.kind==='user'&&cdInterestTypes.includes(type)?'block':'none';
+            const dw=document.getElementById('cdDescriptionWrap');
+            if(dw)dw.style.display=type==='অন্যান্য'?'block':'none';
+            cdCalcTotal();
+        }
+        function cdCalcTotal(){
+            const a=Number(document.getElementById('cdAmount')?.value)||0;
+            const i=Number(document.getElementById('cdInterest')?.value)||0;
+            const type=document.getElementById('cdType')?.value||'';
+            const total=a+(cdTarget?.kind==='user'&&cdInterestTypes.includes(type)?i:0);
+            const el=document.getElementById('cdTotalPreview');if(el)el.innerText=cdMoney(total);
+        }
+        function cdShowTarget(){
+            const el=document.getElementById('cdTargetCard');if(!el)return;
+            if(!cdTarget){el.innerHTML='ইউজার আইডি অথবা ব্রাঞ্চ কোড দিয়ে সার্চ করুন।';return;}
+            const branch=cdTarget.kind==='branch';
+            const rows=branch?[['ব্রাঞ্চ কোড',cdTarget.code||cdTarget.id],['নাম',cdTarget.name],['ঠিকানা',cdTarget.address],['মোবাইল',cdTarget.mobile]]:
+              [['ইউজার আইডি',cdTarget.code||cdTarget.id],['নাম',cdTarget.name],['ব্রাঞ্চ',cdTarget.branch],['পদবী',cdTarget.designation||cdTarget.role],['মোবাইল',cdTarget.mobile||cdTarget.phone]];
+            el.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'+rows.map(x=>'<div><small>'+cdEsc(x[0])+'</small><b style="display:block">'+cdEsc(x[1]||'-')+'</b></div>').join('')+'</div><p><b>ধরন:</b> '+(branch?'ব্রাঞ্চ':'ইউজার')+'</p>';
+            const sel=document.getElementById('cdType');if(sel)sel.innerHTML=cdTypeOptions();
+            cdUpdateFields();
+        }
+        async function cdSearchTarget(){
+            const q=String(document.getElementById('cdSearchInput')?.value||'').trim(),msg=document.getElementById('cdSearchMessage');
+            if(!q){alert('ইউজার আইডি অথবা ব্রাঞ্চ কোড লিখুন।');return;}
+            msg.innerText='সার্চ হচ্ছে...';cdTarget=null;cdShowTarget();
+            try{
+                const us=await window.getDoc(window.doc(window.db,'app_users',q));
+                if(us.exists())cdTarget=Object.assign({id:us.id},us.data()||{},{kind:'user'});
+                else{
+                    const bs=await window.getDocs(window.collection(window.db,'branches'));
+                    bs.forEach(d=>{const b=d.data()||{};if(!cdTarget&&String(b.code||d.id).trim().toLowerCase()===q.toLowerCase())cdTarget=Object.assign({id:d.id},b,{kind:'branch'});});
+                }
+                if(!cdTarget){msg.innerText='ইউজার বা ব্রাঞ্চ পাওয়া যায়নি।';return;}
+                cdShowTarget();msg.innerText=(cdTarget.kind==='user'?'ইউজার':'ব্রাঞ্চ')+' পাওয়া গেছে।';
+            }catch(e){console.error(e);msg.innerText='সার্চে সমস্যা: '+(e.message||'');}
+        }
+        async function cdSave(){
+            if(!cdTarget){alert('আগে ইউজার অথবা ব্রাঞ্চ সার্চ করুন।');return;}
+            const type=document.getElementById('cdType').value;
+            const amount=Math.round((Number(document.getElementById('cdAmount').value)||0)*100)/100;
+            const interest=cdTarget.kind==='user'&&cdInterestTypes.includes(type)?Math.round((Number(document.getElementById('cdInterest').value)||0)*100)/100:0;
+            const description=String(document.getElementById('cdDescription').value||'').trim();
+            const note=String(document.getElementById('cdNote').value||'').trim();
+            const date=document.getElementById('cdDate').value,time=document.getElementById('cdTime').value;
+            if(!type){alert('খাত নির্বাচন করুন।');return;}if(amount<=0){alert('মূল টাকার পরিমাণ লিখুন।');return;}
+            if(type==='অন্যান্য'&&!description){alert('অন্যান্য খাতের বিবরণ লিখুন।');return;}
+            if(!date||!time){alert('তারিখ ও সময় দিন।');return;}
+            const actor=getActiveSomitiUserInfo();if(!actor?.userId){alert('বিতরণকারীর লগইন তথ্য পাওয়া যায়নি।');return;}
+            const total=Math.round((amount+interest)*100)/100;
+            if(!confirm('সর্বমোট ৳ '+cdMoney(total)+' ক্যাশ বিতরণ সেভ করবেন?'))return;
+            const btn=document.getElementById('cdSaveBtn');btn.disabled=true;btn.innerText='সেভ হচ্ছে...';
+            try{
+                await window.addDoc(window.collection(window.db,'cash_disbursements'),{
+                    date,time,createdAt:new Date().toISOString(),recipientType:cdTarget.kind,
+                    recipientId:String(cdTarget.code||cdTarget.id||''),recipientName:String(cdTarget.name||''),
+                    recipientBranch:String(cdTarget.branch||cdTarget.name||''),recipientProfile:cdTarget,
+                    category:type,description:description||note,principalAmount:amount,interestAmount:interest,totalAmount:total,note,
+                    distributorUserId:String(actor.userId||''),distributorUserName:String(actor.userName||''),
+                    distributorBranch:String(actor.branch||''),distributorRole:String(localStorage.getItem('loggedUserRole')||''),status:'Completed'
+                });
+                document.getElementById('cdSaveResult').innerHTML='<p style="padding:12px;background:#ecfdf5;border-radius:8px">ক্যাশ বিতরণ সেভ হয়েছে। মূল টাকা ৳ '+cdMoney(amount)+' | ইন্টারেস্ট ৳ '+cdMoney(interest)+' | সর্বমোট ৳ '+cdMoney(total)+'</p>';
+                ['cdAmount','cdInterest','cdDescription','cdNote'].forEach(id=>document.getElementById(id).value='');cdCalcTotal();await cdLoadHistory();
+            }catch(e){console.error(e);alert('সেভ করতে সমস্যা হয়েছে: '+(e.message||''));}
+            finally{btn.disabled=false;btn.innerText='💾 ক্যাশ বিতরণ সেভ করুন';}
+        }
+        function cdGroups(rows){
+            const m=new Map();rows.forEach(r=>{const k=[r.recipientType,r.recipientId,r.category].join('|');if(!m.has(k))m.set(k,{...r,principal:0,interest:0,total:0,count:0});const g=m.get(k);g.principal+=Number(r.principalAmount)||0;g.interest+=Number(r.interestAmount)||0;g.total+=Number(r.totalAmount)||0;g.count++;});return [...m.values()];
+        }
+        async function cdLoadHistory(){
+            const date=document.getElementById('cdHistoryDate')?.value||cdToday(),host=document.getElementById('cdHistoryArea');if(!host)return;
+            host.innerHTML='হিসাব লোড হচ্ছে...';
+            try{
+                const snap=await window.getDocs(window.collection(window.db,'cash_disbursements'));cdHistory=[];
+                snap.forEach(d=>{const r=Object.assign({id:d.id},d.data()||{});if(String(r.date||'').slice(0,10)===date)cdHistory.push(r);});
+                cdHistory.sort((a,b)=>String(a.time||'').localeCompare(String(b.time||'')));
+                if(!cdHistory.length){host.innerHTML='এই তারিখে কোনো ক্যাশ বিতরণ নেই।';return;}
+                const groups=cdGroups(cdHistory);
+                const sum=k=>cdHistory.reduce((n,r)=>n+(Number(r[k])||0),0);
+                const gh=groups.map(g=>'<tr><td>'+cdEsc(g.recipientName||g.recipientId)+' ('+cdEsc(g.recipientId)+')</td><td>'+cdEsc(g.category)+'</td><td>'+cdMoney(g.principal)+'</td><td>'+cdMoney(g.interest)+'</td><td><b>'+cdMoney(g.total)+'</b></td><td>'+g.count+'</td></tr>').join('');
+                const dh=cdHistory.map(r=>'<tr><td>'+cdEsc(r.time)+'</td><td>'+cdEsc(r.recipientType==='branch'?'ব্রাঞ্চ':'ইউজার')+'</td><td>'+cdEsc(r.recipientName)+' ('+cdEsc(r.recipientId)+')</td><td>'+cdEsc(r.category)+' '+cdEsc(r.description||'')+'</td><td>'+cdMoney(r.principalAmount)+'</td><td>'+cdMoney(r.interestAmount)+'</td><td>'+cdMoney(r.totalAmount)+'</td><td>'+cdEsc(r.distributorUserName)+' ('+cdEsc(r.distributorUserId)+')</td></tr>').join('');
+                host.innerHTML='<div style="overflow-x:auto"><h4>খাতভিত্তিক গ্রুপিং</h4><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr><th>প্রাপক</th><th>খাত</th><th>মূল টাকা</th><th>ইন্টারেস্ট</th><th>মোট</th><th>বার</th></tr></thead><tbody>'+gh+'</tbody></table><h4>লেনদেনের বিস্তারিত</h4><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr><th>সময়</th><th>ধরন</th><th>প্রাপক</th><th>খাত/বিবরণ</th><th>মূল</th><th>ইন্টারেস্ট</th><th>মোট</th><th>বিতরণকারী</th></tr></thead><tbody>'+dh+'</tbody><tfoot><tr style="font-weight:bold;background:#eff6ff"><td colspan="4">সর্বমোট</td><td>'+cdMoney(sum('principalAmount'))+'</td><td>'+cdMoney(sum('interestAmount'))+'</td><td>'+cdMoney(sum('totalAmount'))+'</td><td></td></tr></tfoot></table></div>';
+            }catch(e){console.error(e);host.innerHTML='হিসাব লোড করতে সমস্যা হয়েছে: '+cdEsc(e.message||'');}
+        }
+        function cdPrintHistory(){
+            if(!cdHistory.length){alert('প্রিন্ট করার মতো হিসাব নেই।');return;}
+            const date=document.getElementById('cdHistoryDate').value,groups=cdGroups(cdHistory),sum=k=>cdHistory.reduce((n,r)=>n+(Number(r[k])||0),0);
+            const gh=groups.map(g=>'<tr><td>'+cdEsc(g.recipientName||g.recipientId)+' ('+cdEsc(g.recipientId)+')</td><td>'+cdEsc(g.category)+'</td><td>'+cdMoney(g.principal)+'</td><td>'+cdMoney(g.interest)+'</td><td>'+cdMoney(g.total)+'</td><td>'+g.count+'</td></tr>').join('');
+            const dh=cdHistory.map(r=>'<tr><td>'+cdEsc(r.time)+'</td><td>'+cdEsc(r.recipientName)+' ('+cdEsc(r.recipientId)+')</td><td>'+cdEsc(r.category)+' '+cdEsc(r.description||'')+'</td><td>'+cdMoney(r.principalAmount)+'</td><td>'+cdMoney(r.interestAmount)+'</td><td>'+cdMoney(r.totalAmount)+'</td><td>'+cdEsc(r.distributorUserName)+' ('+cdEsc(r.distributorUserId)+')</td></tr>').join('');
+            const w=window.open('','_blank','width=1100,height=800');if(!w){alert('প্রিন্ট পপ-আপ অনুমতি দিন।');return;}
+            w.document.write('<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>ক্যাশ বিতরণ রিপোর্ট</title><style>body{font-family:Arial;padding:24px}h2{text-align:center}table{width:100%;border-collapse:collapse;margin:12px 0 22px;font-size:12px}th,td{border:1px solid #94a3b8;padding:7px}th{background:#eaf2ff}</style></head><body><h2>ক্যাশ বিতরণ রিপোর্ট</h2><p>তারিখ: '+cdEsc(date)+' | প্রিন্টকারী: '+cdEsc(cdActor?.name||cdActor?.userName||'-')+' ('+cdEsc(cdActor?.userId||'-')+')</p><h3>খাতভিত্তিক গ্রুপিং</h3><table><tr><th>প্রাপক</th><th>খাত</th><th>মূল</th><th>ইন্টারেস্ট</th><th>মোট</th><th>বার</th></tr>'+gh+'</table><h3>লেনদেনের বিস্তারিত</h3><table><tr><th>সময়</th><th>প্রাপক</th><th>খাত/বিবরণ</th><th>মূল</th><th>ইন্টারেস্ট</th><th>মোট</th><th>বিতরণকারী</th></tr>'+dh+'</table><b>সর্বমোট: মূল ৳ '+cdMoney(sum('principalAmount'))+' | ইন্টারেস্ট ৳ '+cdMoney(sum('interestAmount'))+' | মোট ৳ '+cdMoney(sum('totalAmount'))+'</b><script>window.onload=function(){window.print();};<\/script></body></html>');w.document.close();
+        }
+        async function renderCashDistributionUI(container){
+            const u=getActiveSomitiUserInfo();cdActor={userId:u.userId,userName:u.userName,branch:u.branch};
+            try{if(u.userId&&u.userId!=='admin'){const s=await window.getDoc(window.doc(window.db,'app_users',u.userId));if(s.exists())cdActor=Object.assign(cdActor,s.data()||{});}}catch(e){console.warn(e);}
+            cdTarget=null;const now=new Date(),iso=new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString();
+            container.innerHTML='<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:14px;padding:20px"><h3 style="color:#1e3c72">💸 ক্যাশ বিতরণ</h3>'+
+            '<section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>১. ক্যাশ বিতরণকারীর তথ্য</h4><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px"><div>নাম<b style="display:block">'+cdEsc(cdActor.name||cdActor.userName||'-')+'</b></div><div>ইউজার আইডি<b style="display:block">'+cdEsc(cdActor.code||cdActor.userId||'-')+'</b></div><div>ব্রাঞ্চ<b style="display:block">'+cdEsc(cdActor.branch||'-')+'</b></div><div>পদবী<b style="display:block">'+cdEsc(cdActor.designation||cdActor.role||'-')+'</b></div></div></section>'+
+            '<section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>২. ইউজার আইডি / ব্রাঞ্চ কোড সার্চ</h4><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cdSearchInput" placeholder="ইউজার আইডি অথবা ব্রাঞ্চ কোড" style="flex:1;min-width:190px;padding:11px;border:1px solid #cbd5e1;border-radius:7px"><button onclick="cdSearchTarget()" style="padding:10px 20px;background:#1e3c72;color:white;border:0;border-radius:8px">সার্চ</button></div><p id="cdSearchMessage"></p><div id="cdTargetCard" style="padding:12px;background:#f8fafc;border-radius:8px">সার্চ করে প্রাপকের তথ্য দেখুন।</div></section>'+
+            '<section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৩. ক্যাশ বিতরণ</h4><label>বিতরণের খাত</label><select id="cdType" onchange="cdUpdateFields()" style="width:100%;padding:11px;border:1px solid #cbd5e1;border-radius:7px"><option value="">আগে সার্চ করুন</option></select><div id="cdDescriptionWrap" style="display:none;margin-top:10px"><label>অন্যান্য বিবরণ</label><input id="cdDescription" placeholder="বিবরণ লিখুন" style="width:100%;padding:10px;box-sizing:border-box"></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-top:12px"><div><label>মূল বিতরণকৃত টাকা</label><input id="cdAmount" type="number" min="0" step="0.01" oninput="cdCalcTotal()" placeholder="টাকার পরিমাণ" style="width:100%;padding:11px;box-sizing:border-box"></div><div id="cdInterestWrap" style="display:none"><label>ইন্টারেস্টের টাকা</label><input id="cdInterest" type="number" min="0" step="0.01" oninput="cdCalcTotal()" placeholder="ইন্টারেস্ট" style="width:100%;padding:11px;box-sizing:border-box"></div></div><p style="text-align:right;background:#eff6ff;padding:12px">সর্বমোট: <b>৳ <span id="cdTotalPreview">0.00</span></b></p><label>বিবরণ / নোট</label><textarea id="cdNote" rows="2" style="width:100%;padding:10px;box-sizing:border-box"></textarea><p>তারিখ <input id="cdDate" type="date" value="'+iso.slice(0,10)+'"> সময় <input id="cdTime" type="time" step="1" value="'+iso.slice(11,19)+'"></p><button id="cdSaveBtn" onclick="cdSave()" style="padding:12px 22px;background:#15803d;color:white;border:0;border-radius:8px">💾 ক্যাশ বিতরণ সেভ করুন</button><div id="cdSaveResult"></div></section>'+
+            '<section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৪. তারিখভিত্তিক হিসাব ও প্রিন্ট</h4><label>তারিখ <input id="cdHistoryDate" type="date" value="'+iso.slice(0,10)+'"></label> <button onclick="cdLoadHistory()">হিসাব দেখুন</button> <button onclick="cdPrintHistory()">🖨️ প্রিন্ট</button><div id="cdHistoryArea" style="margin-top:14px">হিসাব লোড হচ্ছে...</div></section></div>';
+            await cdLoadHistory();
+        }
+
         // =========================================================================
         // সেভিংস অ্যান্ড ডিপিএস: সেভিং/ডিপিএস (Savings-1)
         // =========================================================================
