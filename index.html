@@ -617,6 +617,8 @@
                 await renderCashReceiveUI(formArea);
              } else if (moduleKey === 'Report-2') {
                 await renderCashDistributionUI(formArea);
+             } else if (moduleKey === 'Report-3') {
+                await renderCashReportUI(formArea);
              } else if (moduleKey === 'Savings-1') {
                 await renderSavingsDpsUI(formArea);
              } else if (moduleKey === 'Savings-2') {
@@ -6660,6 +6662,111 @@ function crInputBlock(label,key,extra){
             '<section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৩. ক্যাশ বিতরণ</h4><label>বিতরণের খাত</label><select id="cdType" onchange="cdUpdateFields()" style="width:100%;padding:11px;border:1px solid #cbd5e1;border-radius:7px"><option value="">আগে সার্চ করুন</option></select><div id="cdDescriptionWrap" style="display:none;margin-top:10px"><label>অন্যান্য বিবরণ</label><input id="cdDescription" placeholder="বিবরণ লিখুন" style="width:100%;padding:10px;box-sizing:border-box"></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-top:12px"><div><label>মূল বিতরণকৃত টাকা</label><input id="cdAmount" type="number" min="0" step="0.01" oninput="cdCalcTotal()" placeholder="টাকার পরিমাণ" style="width:100%;padding:11px;box-sizing:border-box"></div><div id="cdInterestWrap" style="display:none"><label>ইন্টারেস্টের টাকা</label><input id="cdInterest" type="number" min="0" step="0.01" oninput="cdCalcTotal()" placeholder="ইন্টারেস্ট" style="width:100%;padding:11px;box-sizing:border-box"></div></div><p style="text-align:right;background:#eff6ff;padding:12px">সর্বমোট: <b>৳ <span id="cdTotalPreview">0.00</span></b></p><label>বিবরণ / নোট</label><textarea id="cdNote" rows="2" style="width:100%;padding:10px;box-sizing:border-box"></textarea><p>তারিখ <input id="cdDate" type="date" value="'+iso.slice(0,10)+'"> সময় <input id="cdTime" type="time" step="1" value="'+iso.slice(11,19)+'"></p><button id="cdSaveBtn" onclick="cdSave()" style="padding:12px 22px;background:#15803d;color:white;border:0;border-radius:8px">💾 ক্যাশ বিতরণ সেভ করুন</button><div id="cdSaveResult"></div></section>'+
             '<section style="background:white;padding:15px;border:1px solid #bfdbfe;border-radius:10px;margin:12px 0"><h4>৪. তারিখভিত্তিক হিসাব ও প্রিন্ট</h4><label>তারিখ <input id="cdHistoryDate" type="date" value="'+iso.slice(0,10)+'"></label> <button onclick="cdLoadHistory()">হিসাব দেখুন</button> <button onclick="cdPrintHistory()">🖨️ প্রিন্ট</button><div id="cdHistoryArea" style="margin-top:14px">হিসাব লোড হচ্ছে...</div></section></div>';
             await cdLoadHistory();
+        }
+
+
+        // =========================================================================
+        // ক্যাশ রিপোর্ট: ক্যাশ গ্রহণ + ক্যাশ বিতরণ (Report-3)
+        // =========================================================================
+        let cashReportRows={receipts:[],disbursements:[]},cashReportActor=null,cashReportBusy=false;
+        function cashReportToday(){const n=new Date();return new Date(n.getTime()-n.getTimezoneOffset()*60000).toISOString().slice(0,10);}
+        function cashReportMoney(v){return (Number(v)||0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});}
+        function cashReportStatus(v){return ({Completed:'সম্পন্ন',Received:'গ্রহণ সম্পন্ন',Pending:'প্রাপক ব্রাঞ্চের গ্রহণ অপেক্ষমাণ',AwaitingAdminApproval:'অ্যাডমিন অনুমোদন অপেক্ষমাণ',Rejected:'বাতিল'})[v]||v||'-';}
+        function cashReportReceiptItems(r){
+            const out=[],items=r.items||{};
+            Object.keys(items).forEach(k=>(Array.isArray(items[k])?items[k]:[]).forEach(x=>out.push((x.type||({loan:'ঋণ',savings:'সঞ্চয়',deposit:'ডিপোজিট',admission:'ভর্তি ফি',insurance:'বীমা',other:'অন্যান্য'}[k]||k))+(x.description?' — '+x.description:'')+' ৳ '+cashReportMoney(x.amount))));
+            if(out.length)return out.join(' | ');
+            const a=r.amounts||{};
+            return ['loan','savings','deposit','admissionFee','insurance','other'].filter(k=>Number(a[k])>0).map(k=>({loan:'ঋণ',savings:'সঞ্চয়',deposit:'ডিপোজিট',admissionFee:'ভর্তি ফি',insurance:'বীমা',other:'অন্যান্য'}[k])+' ৳ '+cashReportMoney(a[k])).join(' | ')||r.category||r.note||'-';
+        }
+        async function cashReportLoad(){
+            const from=String(document.getElementById('cashReportFrom')?.value||''),to=String(document.getElementById('cashReportTo')?.value||''),host=document.getElementById('cashReportResults');
+            if(!host)return;
+            if(!from||!to||from>to){host.innerHTML='<p style="color:#b91c1c">সঠিক শুরুর ও শেষ তারিখ নির্বাচন করুন।</p>';return;}
+            host.innerHTML='নির্বাচিত সময়ের ক্যাশ গ্রহণ ও বিতরণের তথ্য খোঁজা হচ্ছে...';
+            try{
+                const actor=getActiveSomitiUserInfo(),isAdmin=await verifyCurrentUserAdminRole(),branch=String(actor.branch||'').trim();
+                if(!isAdmin&&!branch)throw new Error('আপনার লগইন প্রোফাইলে ব্রাঞ্চ নির্ধারিত নেই।');
+                const rc=window.collection(window.db,'cash_receipts'),dc=window.collection(window.db,'cash_disbursements');
+                const rq=isAdmin?rc:window.query(rc,window.where('branch','==',branch));
+                const dq=isAdmin?dc:window.query(dc,window.where('distributorBranch','==',branch));
+                const snaps=await Promise.all([window.getDocs(rq),window.getDocs(dq)]),receipts=[],disbursements=[];
+                snaps[0].forEach(d=>{const r=Object.assign({id:d.id},d.data()||{}),date=String(r.date||r.receivedDate||r.createdAt||'').slice(0,10);if(date>=from&&date<=to)receipts.push(r);});
+                snaps[1].forEach(d=>{const r=Object.assign({id:d.id},d.data()||{}),date=String(r.date||r.createdAt||'').slice(0,10);if(date>=from&&date<=to)disbursements.push(r);});
+                receipts.sort((a,b)=>(String(a.date||'')+' '+String(a.time||'')).localeCompare(String(b.date||'')+' '+String(b.time||'')));
+                disbursements.sort((a,b)=>(String(a.date||'')+' '+String(a.time||'')).localeCompare(String(b.date||'')+' '+String(b.time||'')));
+                cashReportRows={receipts,disbursements,from,to,branch,isAdmin};cashReportRender();
+            }catch(e){console.error(e);host.innerHTML='<p style="color:#b91c1c">রিপোর্ট লোড করতে সমস্যা হয়েছে: '+crEsc(e.message||'')+'</p>';}
+        }
+        function cashReportRender(){
+            const host=document.getElementById('cashReportResults');if(!host)return;
+            const rs=cashReportRows.receipts||[],ds=cashReportRows.disbursements||[];
+            const received=rs.reduce((n,r)=>n+(Number(r.totalAmount??r.amount)||0),0),distributed=ds.reduce((n,r)=>n+(Number(r.totalAmount??r.amount)||0),0);
+            const receiptRows=rs.map(r=>{
+                const p=r.payerProfile||{},amount=Number(r.totalAmount??r.amount)||0;
+                return '<tr><td>'+crEsc(r.date||'-')+' '+crEsc(r.time||'')+'</td><td><b>'+crEsc(r.transactionNumber||r.id)+'</b></td><td>'+crEsc(r.receivedFromUserName||p.name||r.receivedFromBranch||'-')+' ('+crEsc(r.receivedFromUserId||p.code||p.id||'-')+')</td><td>'+crEsc(r.receivedFromBranch||p.branch||'-')+'</td><td>'+crEsc(r.receiverUserName||'-')+' ('+crEsc(r.receiverUserId||'-')+')</td><td>'+crEsc(cashReportReceiptItems(r))+'</td><td>৳ '+cashReportMoney(amount)+'</td><td>'+crEsc(cashReportStatus(r.status))+'</td><td>'+crEsc(r.note||'-')+'</td></tr>';
+            }).join('');
+            const disbursementRows=ds.map(r=>{
+                const amount=Number(r.totalAmount??r.amount)||0;
+                return '<tr><td>'+crEsc(r.date||'-')+' '+crEsc(r.time||'')+'</td><td><b>'+crEsc(r.transactionNumber||r.id)+'</b></td><td>'+crEsc(r.recipientType==='branch'?'ব্রাঞ্চ':'ইউজার')+'</td><td>'+crEsc(r.recipientName||'-')+' ('+crEsc(r.recipientId||'-')+')</td><td>'+crEsc(r.recipientBranch||r.recipientProfile?.branch||'-')+'</td><td>'+crEsc(r.distributorUserName||'-')+' ('+crEsc(r.distributorUserId||'-')+')</td><td>'+crEsc(r.category||'-')+(r.description?' — '+crEsc(r.description):'')+'</td><td>মূল ৳ '+cashReportMoney(r.principalAmount)+'<br>ইন্টারেস্ট ৳ '+cashReportMoney(r.interestAmount)+'<br><b>মোট ৳ '+cashReportMoney(amount)+'</b></td><td>'+crEsc(cashReportStatus(r.status))+'</td><td>'+crEsc(r.note||'-')+'</td></tr>';
+            }).join('');
+            const noRows='<tr><td colspan="10" style="text-align:center;padding:16px">এই সময়সীমায় কোনো লেনদেন পাওয়া যায়নি।</td></tr>';
+            host.innerHTML='<p>সময়কাল: <b>'+crEsc(cashReportRows.from)+'</b> থেকে <b>'+crEsc(cashReportRows.to)+'</b> | ব্রাঞ্চ: <b>'+crEsc(cashReportRows.isAdmin?'সকল ব্রাঞ্চ':cashReportRows.branch)+'</b></p>'+
+                '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;margin:14px 0">'+
+                '<div style="background:#ecfdf5;padding:14px;border-radius:9px">মোট ক্যাশ গ্রহণ<h3>৳ '+cashReportMoney(received)+'</h3>'+rs.length+'টি লেনদেন</div>'+
+                '<div style="background:#fff7ed;padding:14px;border-radius:9px">মোট ক্যাশ বিতরণ<h3>৳ '+cashReportMoney(distributed)+'</h3>'+ds.length+'টি লেনদেন</div>'+
+                '<div style="background:#eff6ff;padding:14px;border-radius:9px">গ্রহণ − বিতরণ<h3>৳ '+cashReportMoney(received-distributed)+'</h3></div>'+
+                '<div style="background:#f1f5f9;padding:14px;border-radius:9px">মোট লেনদেন<h3>'+(rs.length+ds.length)+'</h3></div></div>'+
+                '<h3 style="color:#047857">১. ক্যাশ গ্রহণের বিস্তারিত</h3><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th>তারিখ/সময়</th><th>ট্রানজেকশন</th><th>কার কাছ থেকে</th><th>প্রেরক ব্রাঞ্চ</th><th>গ্রহণকারী</th><th>খাত/বিবরণ</th><th>পরিমাণ</th><th>অবস্থা</th><th>নোট</th></tr></thead><tbody>'+(receiptRows||noRows)+'</tbody><tfoot><tr><th colspan="6">মোট ক্যাশ গ্রহণ</th><th>৳ '+cashReportMoney(received)+'</th><th colspan="2"></th></tr></tfoot></table></div>'+
+                '<h3 style="color:#c2410c;margin-top:24px">২. ক্যাশ বিতরণের বিস্তারিত</h3><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th>তারিখ/সময়</th><th>ট্রানজেকশন</th><th>ধরন</th><th>প্রাপক</th><th>প্রাপক ব্রাঞ্চ</th><th>বিতরণকারী</th><th>খাত/বিবরণ</th><th>মূল/ইন্টারেস্ট/মোট</th><th>অবস্থা</th><th>নোট</th></tr></thead><tbody>'+(disbursementRows||noRows)+'</tbody><tfoot><tr><th colspan="7">মোট ক্যাশ বিতরণ</th><th>৳ '+cashReportMoney(distributed)+'</th><th colspan="2"></th></tr></tfoot></table></div>';
+        }
+        async function cashReportPrint(){
+            if(cashReportBusy)return;
+            const rs=cashReportRows.receipts||[],ds=cashReportRows.disbursements||[];
+            if(!cashReportRows.from||(!rs.length&&!ds.length)){alert('আগে রিপোর্ট সার্চ করুন এবং প্রিন্ট করার মতো তথ্য থাকতে হবে।');return;}
+            const w=window.open('','_blank','width=1200,height=850');if(!w){alert('প্রিন্ট পেজ খুলতে পপ-আপ অনুমতি দিন।');return;}
+            cashReportBusy=true;
+            try{
+                const u=getActiveSomitiUserInfo(),a=cashReportActor||u,printedAt=new Date().toISOString();
+                const received=rs.reduce((n,r)=>n+(Number(r.totalAmount??r.amount)||0),0),distributed=ds.reduce((n,r)=>n+(Number(r.totalAmount??r.amount)||0),0);
+                const log={reportType:'cash_report',fromDate:cashReportRows.from,toDate:cashReportRows.to,branch:cashReportRows.isAdmin?'ALL':cashReportRows.branch,
+                    printedByUserId:String(a.userId||u.userId||''),printedByUserName:String(a.name||a.userName||u.userName||''),printedByBranch:String(a.branch||u.branch||''),
+                    printedByRole:String(a.designation||a.role||localStorage.getItem('loggedUserRole')||''),printedAt,
+                    receivedCount:rs.length,disbursementCount:ds.length,receivedTotal:received,disbursementTotal:distributed,netTotal:received-distributed};
+                await window.addDoc(window.collection(window.db,'cash_report_print_logs'),log);
+                const rr=rs.map(r=>'<tr><td>'+crEsc(r.date||'-')+' '+crEsc(r.time||'')+'</td><td>'+crEsc(r.transactionNumber||r.id)+'</td><td>'+crEsc(r.receivedFromUserName||r.payerProfile?.name||'-')+'</td><td>'+crEsc(r.receivedFromBranch||r.payerProfile?.branch||'-')+'</td><td>'+crEsc(r.receiverUserName||'-')+'</td><td>'+crEsc(cashReportReceiptItems(r))+'</td><td>৳ '+cashReportMoney(r.totalAmount??r.amount)+'</td><td>'+crEsc(cashReportStatus(r.status))+'</td><td>'+crEsc(r.note||'-')+'</td></tr>').join('');
+                const dr=ds.map(r=>'<tr><td>'+crEsc(r.date||'-')+' '+crEsc(r.time||'')+'</td><td>'+crEsc(r.transactionNumber||r.id)+'</td><td>'+crEsc(r.recipientType==='branch'?'ব্রাঞ্চ':'ইউজার')+'</td><td>'+crEsc(r.recipientName||'-')+' ('+crEsc(r.recipientId||'-')+')</td><td>'+crEsc(r.recipientBranch||'-')+'</td><td>'+crEsc(r.distributorUserName||'-')+'</td><td>'+crEsc(r.category||'-')+(r.description?' — '+crEsc(r.description):'')+'</td><td>মূল ৳ '+cashReportMoney(r.principalAmount)+'<br>ইন্টারেস্ট ৳ '+cashReportMoney(r.interestAmount)+'<br><b>মোট ৳ '+cashReportMoney(r.totalAmount??r.amount)+'</b></td><td>'+crEsc(cashReportStatus(r.status))+'</td><td>'+crEsc(r.note||'-')+'</td></tr>').join('');
+                const empty='<tr><td colspan="10">কোনো লেনদেন নেই</td></tr>';
+                w.document.write('<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>ক্যাশ রিপোর্ট</title><style>body{font-family:Arial,sans-serif;padding:22px;color:#172033}h2,h3{text-align:center}p{font-size:12px}table{width:100%;border-collapse:collapse;margin:12px 0 24px;font-size:10px}th,td{border:1px solid #94a3b8;padding:6px;vertical-align:top}th{background:#eaf2ff}.summary{display:flex;gap:10px;margin:16px 0}.summary div{border:1px solid #cbd5e1;padding:10px;flex:1}@media print{body{padding:8px}tr{break-inside:avoid}}</style></head><body>'+
+                    '<h2>ক্যাশ রিপোর্ট</h2><p>সময়কাল: '+crEsc(cashReportRows.from)+' থেকে '+crEsc(cashReportRows.to)+' | ব্রাঞ্চ: '+crEsc(cashReportRows.isAdmin?'সকল ব্রাঞ্চ':cashReportRows.branch)+'</p>'+
+                    '<p>প্রিন্ট করেছেন: '+crEsc(log.printedByUserName)+' | ইউজার আইডি: '+crEsc(log.printedByUserId)+' | ব্রাঞ্চ: '+crEsc(log.printedByBranch)+' | প্রিন্টের সময়: '+crEsc(new Date(printedAt).toLocaleString('en-GB'))+'</p>'+
+                    '<div class="summary"><div>মোট গ্রহণ<br><b>৳ '+cashReportMoney(received)+'</b></div><div>মোট বিতরণ<br><b>৳ '+cashReportMoney(distributed)+'</b></div><div>পার্থক্য<br><b>৳ '+cashReportMoney(received-distributed)+'</b></div><div>মোট লেনদেন<br><b>'+(rs.length+ds.length)+'</b></div></div>'+
+                    '<h3>১. ক্যাশ গ্রহণের বিস্তারিত</h3><table><tr><th>তারিখ/সময়</th><th>ট্রানজেকশন</th><th>কার কাছ থেকে</th><th>প্রেরক ব্রাঞ্চ</th><th>গ্রহণকারী</th><th>খাত/বিবরণ</th><th>পরিমাণ</th><th>অবস্থা</th><th>নোট</th></tr>'+(rr||empty)+'</table>'+
+                    '<h3>২. ক্যাশ বিতরণের বিস্তারিত</h3><table><tr><th>তারিখ/সময়</th><th>ট্রানজেকশন</th><th>ধরন</th><th>প্রাপক</th><th>প্রাপক ব্রাঞ্চ</th><th>বিতরণকারী</th><th>খাত/বিবরণ</th><th>মূল/ইন্টারেস্ট/মোট</th><th>অবস্থা</th><th>নোট</th></tr>'+(dr||empty)+'</table><script>window.onload=function(){window.print();};<\/script></body></html>');
+                w.document.close();
+            }catch(e){console.error(e);try{w.close();}catch(_){}alert('প্রিন্ট রেকর্ড সংরক্ষণ করা যায়নি, তাই প্রিন্ট করা হয়নি: '+(e.message||''));}
+            finally{cashReportBusy=false;}
+        }
+        function cashReportSetRange(days){
+            const to=cashReportToday(),d=new Date(to+'T00:00:00');d.setDate(d.getDate()-Math.max(0,Number(days)-1));
+            const from=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);
+            const a=document.getElementById('cashReportFrom'),b=document.getElementById('cashReportTo');if(a)a.value=from;if(b)b.value=to;
+            cashReportLoad();
+        }
+        async function renderCashReportUI(container){
+            const u=getActiveSomitiUserInfo();cashReportActor={userId:u.userId,userName:u.userName,branch:u.branch};
+            try{if(u.userId&&u.userId!=='admin'){const s=await window.getDoc(window.doc(window.db,'app_users',u.userId));if(s.exists())cashReportActor=Object.assign(cashReportActor,s.data()||{},{userId:u.userId});}}catch(e){console.warn(e);}
+            const today=cashReportToday();
+            container.innerHTML='<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:14px;padding:20px"><h3 style="color:#1e3c72">📊 ক্যাশ রিপোর্ট</h3><p>একই রিপোর্টে ক্যাশ গ্রহণ ও ক্যাশ বিতরণের সম্পূর্ণ লেনদেন দেখুন।</p>'+
+                '<section style="background:white;border:1px solid #bfdbfe;border-radius:10px;padding:15px;margin:14px 0"><h4>রিপোর্টের তারিখ নির্বাচন</h4><div style="display:flex;gap:12px;align-items:end;flex-wrap:wrap">'+
+                '<label>শুরুর তারিখ<br><input id="cashReportFrom" type="date" value="'+today+'" style="padding:10px;border:1px solid #cbd5e1;border-radius:7px"></label>'+
+                '<label>শেষ তারিখ<br><input id="cashReportTo" type="date" value="'+today+'" style="padding:10px;border:1px solid #cbd5e1;border-radius:7px"></label>'+
+                '<button onclick="cashReportLoad()" style="padding:11px 20px;background:#1e3c72;color:white;border:0;border-radius:8px">🔎 সার্চ রিপোর্ট</button>'+
+                '<button onclick="cashReportSetRange(1)" style="padding:10px 14px">আজ</button><button onclick="cashReportSetRange(30)" style="padding:10px 14px">গত ১ মাস</button><button onclick="cashReportSetRange(180)" style="padding:10px 14px">গত ৬ মাস</button>'+
+                '<button onclick="cashReportPrint()" style="padding:11px 18px;background:#047857;color:white;border:0;border-radius:8px">🖨️ রিপোর্ট প্রিন্ট</button></div></section>'+
+                '<div id="cashReportResults" style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-top:14px">রিপোর্ট লোড হচ্ছে...</div></div>';
+            const f=document.getElementById('cashReportFrom'),t=document.getElementById('cashReportTo');if(f)f.value=today;if(t)t.value=today;
+            await cashReportLoad();
         }
 
         // =========================================================================
