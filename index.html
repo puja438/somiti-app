@@ -6878,6 +6878,7 @@ function crInputBlock(label,key,extra){
                 if(/সাপ্তাহিক/.test(String(r.category||''))&&Number(r.interestAmount)>0){g.expense.savingWeeklyInterest=(g.expense.savingWeeklyInterest||0)+Number(r.interestAmount);}
                 const principal=Number(r.principalAmount??r.amount)||0,interest=Number(r.interestAmount)||0;
                 if(interest>0&&key==='depositPrincipal'&&/ডিপোজিট/.test(String(r.category||''))){g.expense.depositPrincipal=(g.expense.depositPrincipal||0)+principal;g.expense.depositInterest=(g.expense.depositInterest||0)+interest;}
+                else if(interest>0&&/সাপ্তাহিক/.test(String(r.category||''))&&/সঞ্চয়|সঞ্চয়/.test(String(r.category||''))){g.expense.savingWeeklyReturn=(g.expense.savingWeeklyReturn||0)+principal;g.expense.savingWeeklyInterest=(g.expense.savingWeeklyInterest||0)+interest;}
                 else g.expense[key]=(g.expense[key]||0)+amount;
                 g.expenseTotal+=amount;g.payments.push(r);
             });
