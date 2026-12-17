@@ -619,6 +619,8 @@
                 await renderCashDistributionUI(formArea);
              } else if (moduleKey === 'Report-3') {
                 await renderCashReportUI(formArea);
+             } else if (moduleKey === 'Report-4') {
+                await renderCollectionReportUI(formArea);
              } else if (moduleKey === 'Savings-1') {
                 await renderSavingsDpsUI(formArea);
              } else if (moduleKey === 'Savings-2') {
@@ -6767,6 +6769,174 @@ function crInputBlock(label,key,extra){
                 '<div id="cashReportResults" style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-top:14px">রিপোর্ট লোড হচ্ছে...</div></div>';
             const f=document.getElementById('cashReportFrom'),t=document.getElementById('cashReportTo');if(f)f.value=today;if(t)t.value=today;
             await cashReportLoad();
+        }
+
+
+        // =========================================================================
+        // কালেকশন রিপোর্ট (Report-4): ইউজারভিত্তিক আয় ও ফেরত/ব্যয়
+        // =========================================================================
+        let collectionReportData={receipts:[],payments:[],users:[],from:'',to:'',branch:'',isAdmin:false};
+        let collectionReportActor=null,collectionReportBusy=false;
+        function collectionReportToday(){const d=new Date();return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);}
+        function collectionReportMoney(v){return (Number(v)||0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});}
+        function collectionReportEsc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+        function collectionReportKey(id,name){return String(id||name||'unknown').trim()||'unknown';}
+        function collectionReportIncomeRows(r){
+            const out=[],items=r.items||{};
+            const map={loan:'ঋণ কালেকশন',savings:'সঞ্চয় কালেকশন',deposit:'ডিপোজিট কালেকশন',admission:'ভর্তি ফি',insurance:'বিমা কালেকশন',other:'অন্যান্য কালেকশন'};
+            Object.keys(items).forEach(k=>{
+                (Array.isArray(items[k])?items[k]:[]).forEach(x=>{
+                    const type=String(x.type||map[k]||k),amount=Number(x.amount)||0;
+                    out.push({key:collectionReportIncomeBucket(k,type),label:collectionReportIncomeLabel(k,type),amount});
+                });
+            });
+            if(!out.length){
+                const a=r.amounts||{};
+                [['loan','ঋণ কালেকশন'],['savings','সঞ্চয় কালেকশন'],['deposit','ডিপোজিট কালেকশন'],['admissionFee','ভর্তি ফি'],['insurance','বিমা কালেকশন'],['other','অন্যান্য কালেকশন']].forEach(([k,label])=>{if(Number(a[k])>0)out.push({key:collectionReportIncomeBucket(k,label),label,amount:Number(a[k])||0});});
+            }
+            return out;
+        }
+        function collectionReportIncomeBucket(k,type){
+            const t=String(type||'');
+            if(k==='loan'||/ঋণ/.test(t)){
+                if(/মাসিক ইন্টারেস্ট|ইন্টারেস্ট/.test(t))return 'loanInterest';
+                if(/দৈনিক/.test(t))return 'loanDaily';
+                if(/সাপ্তাহিক/.test(t))return 'loanWeekly';
+                if(/মাসিক/.test(t))return 'loanMonthly';
+                return 'loanOther';
+            }
+            if(k==='savings'||/সঞ্চয়|সঞ্চয়|ডিপিএস/.test(t)){
+                if(/দৈনিক/.test(t))return 'savingDaily';
+                if(/সাপ্তাহিক/.test(t))return 'savingWeekly';
+                if(/মাসিক|ডিপিএস/.test(t))return 'savingMonthly';
+                return 'savingOther';
+            }
+            if(k==='deposit')return 'deposit';
+            if(k==='admission')return 'admission';
+            if(k==='insurance')return 'insurance';
+            if(k==='other')return 'other';
+            return 'other';
+        }
+        function collectionReportIncomeLabel(k,type){
+            const bucket=collectionReportIncomeBucket(k,type);
+            return ({loanDaily:'দৈনিক লোন কালেকশন',loanWeekly:'সাপ্তাহিক লোন কালেকশন',loanMonthly:'মাসিক লোন কালেকশন',loanInterest:'মাসিক ইন্টারেস্ট কালেকশন',loanOther:'অন্যান্য ঋণ কালেকশন',savingDaily:'দৈনিক সঞ্চয় কালেকশন',savingWeekly:'সাপ্তাহিক সঞ্চয় কালেকশন',savingMonthly:'মাসিক ডিপিএস কালেকশন',savingOther:'অন্যান্য সঞ্চয় কালেকশন',deposit:'ডিপোজিট কালেকশন',admission:'ভর্তি ফি',insurance:'বিমা কালেকশন',other:'অন্যান্য কালেকশন'})[bucket]||type||'অন্যান্য কালেকশন';
+        }
+        function collectionReportExpenseBucket(category){
+            const t=String(category||'').trim();
+            if(/ডিপোজিট/.test(t)&&/মূল|প্রিন্সিপাল|principal/i.test(t))return 'depositPrincipal';
+            if(/ডিপোজিট/.test(t)&&/মুনাফা|ইন্টারেস্ট|সুদ|interest/i.test(t))return 'depositInterest';
+            if(/ডিপোজিট/.test(t))return 'depositPrincipal';
+            if(/দৈনিক/.test(t)&&/সঞ্চয়|সঞ্চয়/.test(t))return 'savingDailyReturn';
+            if(/সাপ্তাহিক/.test(t)&&/সঞ্চয়|সঞ্চয়/.test(t))return 'savingWeeklyReturn';
+            if(/ডিপিএস|মাসিক সঞ্চয়|মাসিক সঞ্চয়/.test(t))return 'dpsReturn';
+            if(/অন্যান্য/.test(t))return 'other';
+            return 'other';
+        }
+        function collectionReportExpenseLabel(bucket){
+            return ({depositPrincipal:'ডিপোজিটের মূলধন ফেরত',depositInterest:'ডিপোজিটের ইন্টারেস্ট ফেরত',savingDailyReturn:'দৈনিক সঞ্চয় ফেরত',savingWeeklyReturn:'সাপ্তাহিক সঞ্চয় ফেরত',savingWeeklyInterest:'সাপ্তাহিক সঞ্চয়ের ইন্টারেস্ট ফেরত',dpsReturn:'মাসিক ডিপিএস ফেরত',other:'অন্যান্য ব্যয়'})[bucket]||'অন্যান্য ব্যয়';
+        }
+        function collectionReportUserInfo(row,kind){
+            if(kind==='income'){const p=row.payerProfile||{};return {id:String(row.receivedFromUserId||p.code||p.id||''),name:String(row.receivedFromUserName||p.name||'অজানা ইউজার'),branch:String(row.receivedFromBranch||p.branch||row.branch||'')};}
+            return {id:String(row.distributorUserId||''),name:String(row.distributorUserName||'অজানা ইউজার'),branch:String(row.distributorBranch||'')};
+        }
+        async function collectionReportLoad(){
+            const from=String(document.getElementById('collectionReportFrom')?.value||''),to=String(document.getElementById('collectionReportTo')?.value||''),host=document.getElementById('collectionReportResults');
+            if(!host)return;
+            if(!from||!to||from>to){host.innerHTML='<p style="color:#b91c1c">সঠিক শুরুর ও শেষ তারিখ নির্বাচন করুন।</p>';return;}
+            host.innerHTML='নির্বাচিত সময়ের কালেকশন ও ফেরতের তথ্য খোঁজা হচ্ছে...';
+            try{
+                const actor=getActiveSomitiUserInfo(),isAdmin=await verifyCurrentUserAdminRole(),branch=String(actor.branch||'').trim();
+                if(!isAdmin&&!branch)throw new Error('আপনার লগইন প্রোফাইলে ব্রাঞ্চ নির্ধারিত নেই।');
+                const [rs,ps,us]=await Promise.all([
+                    window.getDocs(isAdmin?window.collection(window.db,'cash_receipts'):window.query(window.collection(window.db,'cash_receipts'),window.where('branch','==',branch))),
+                    window.getDocs(isAdmin?window.collection(window.db,'cash_disbursements'):window.query(window.collection(window.db,'cash_disbursements'),window.where('distributorBranch','==',branch))),
+                    window.getDocs(window.collection(window.db,'app_users'))
+                ]);
+                const receipts=[],payments=[],users=[];
+                rs.forEach(d=>{const x=Object.assign({id:d.id},d.data()||{}),date=String(x.date||x.receivedDate||x.createdAt||'').slice(0,10);if(date>=from&&date<=to&&(!isAdmin||!document.getElementById('collectionReportBranch')?.value||String(x.branch||'')===document.getElementById('collectionReportBranch').value))receipts.push(x);});
+                ps.forEach(d=>{const x=Object.assign({id:d.id},d.data()||{}),date=String(x.date||x.createdAt||'').slice(0,10);if(date>=from&&date<=to&&(!isAdmin||!document.getElementById('collectionReportBranch')?.value||String(x.distributorBranch||'')===document.getElementById('collectionReportBranch').value))payments.push(x);});
+                us.forEach(d=>{const x=Object.assign({id:d.id},d.data()||{});if(isAdmin||String(x.branch||'').trim()===branch)users.push({id:d.id,name:String(x.name||x.userName||x.fullName||''),branch:String(x.branch||''),code:String(x.code||d.id)});});
+                const selectedBranch=isAdmin?String(document.getElementById('collectionReportBranch')?.value||'') : branch;
+                const scopedReceipts=isAdmin&&selectedBranch?receipts.filter(x=>String(x.branch||'')===selectedBranch):receipts;
+                const scopedPayments=isAdmin&&selectedBranch?payments.filter(x=>String(x.distributorBranch||'')===selectedBranch):payments;
+                collectionReportData={receipts:scopedReceipts,payments:scopedPayments,users,from,to,branch:selectedBranch||(isAdmin?'সকল ব্রাঞ্চ':branch),isAdmin};
+                collectionReportRender();
+            }catch(e){console.error(e);host.innerHTML='<p style="color:#b91c1c">রিপোর্ট লোড করতে সমস্যা হয়েছে: '+collectionReportEsc(e.message||'')+'</p>';}
+        }
+        function collectionReportBuildSummary(){
+            const map=new Map();
+            const get=(id,name,branch)=>{const key=collectionReportKey(id,name);if(!map.has(key))map.set(key,{id:id||'',name:name||'অজানা ইউজার',branch:branch||'',income:{},expense:{},incomeTotal:0,expenseTotal:0,receipts:[],payments:[]});return map.get(key);};
+            collectionReportData.users.forEach(u=>get(u.id,u.name,u.branch));
+            collectionReportData.receipts.forEach(r=>{
+                const u=collectionReportUserInfo(r,'income'),g=get(u.id,u.name,u.branch);
+                collectionReportIncomeRows(r).forEach(x=>{g.income[x.key]=(g.income[x.key]||0)+x.amount;g.incomeTotal+=x.amount;});
+                g.receipts.push(r);
+            });
+            collectionReportData.payments.forEach(r=>{
+                const u=collectionReportUserInfo(r,'expense'),g=get(u.id,u.name,u.branch),amount=Number(r.totalAmount??r.amount??r.principalAmount)||0;
+                let key=collectionReportExpenseBucket(r.category||r.type||'');
+                if(/সাপ্তাহিক/.test(String(r.category||''))&&Number(r.interestAmount)>0){g.expense.savingWeeklyInterest=(g.expense.savingWeeklyInterest||0)+Number(r.interestAmount);}
+                const principal=Number(r.principalAmount??r.amount)||0,interest=Number(r.interestAmount)||0;
+                if(interest>0&&key==='depositPrincipal'&&/ডিপোজিট/.test(String(r.category||''))){g.expense.depositPrincipal=(g.expense.depositPrincipal||0)+principal;g.expense.depositInterest=(g.expense.depositInterest||0)+interest;}
+                else g.expense[key]=(g.expense[key]||0)+amount;
+                g.expenseTotal+=amount;g.payments.push(r);
+            });
+            return [...map.values()].sort((a,b)=>a.name.localeCompare(b.name,'bn'));
+        }
+        function collectionReportRender(){
+            const host=document.getElementById('collectionReportResults');if(!host)return;
+            const groups=collectionReportBuildSummary(),incomeKeys=['admission','deposit','savingDaily','savingWeekly','savingMonthly','insurance','loanDaily','loanWeekly','loanMonthly','loanInterest','other'],expenseKeys=['depositPrincipal','depositInterest','savingDailyReturn','savingWeeklyReturn','savingWeeklyInterest','dpsReturn','other'];
+            const incomeLabels={admission:'ভর্তি ফি',deposit:'ডিপোজিট',savingDaily:'দৈনিক সঞ্চয়',savingWeekly:'সাপ্তাহিক সঞ্চয়',savingMonthly:'মাসিক ডিপিএস',insurance:'বিমা',loanDaily:'দৈনিক লোন',loanWeekly:'সাপ্তাহিক লোন',loanMonthly:'মাসিক লোন',loanInterest:'মাসিক ইন্টারেস্ট',other:'অন্যান্য কালেকশন'};
+            const totals={income:0,expense:0,ic:{},ec:{}};
+            groups.forEach(g=>{totals.income+=g.incomeTotal;totals.expense+=g.expenseTotal;incomeKeys.forEach(k=>totals.ic[k]=(totals.ic[k]||0)+(g.income[k]||0));expenseKeys.forEach(k=>totals.ec[k]=(totals.ec[k]||0)+(g.expense[k]||0));});
+            const expenseLabel={depositPrincipal:'ডিপোজিটের মূলধন ফেরত',depositInterest:'ডিপোজিটের ইন্টারেস্ট ফেরত',savingDailyReturn:'দৈনিক সঞ্চয় ফেরত',savingWeeklyReturn:'সাপ্তাহিক সঞ্চয় ফেরত',savingWeeklyInterest:'সাপ্তাহিক সঞ্চয়ের ইন্টারেস্ট ফেরত',dpsReturn:'মাসিক ডিপিএস ফেরত',other:'অন্যান্য ব্যয়'};
+            const fmt=(n)=>'৳ '+collectionReportMoney(n);
+            const userRows=groups.map((g,i)=>'<tr><td>'+(i+1)+'</td><td><b>'+collectionReportEsc(g.name)+'</b><br><small>'+collectionReportEsc(g.id||'-')+'</small></td><td>'+collectionReportEsc(g.branch||'-')+'</td><td>'+fmt(g.incomeTotal)+'</td><td>'+fmt(g.expenseTotal)+'</td><td><b>'+fmt(g.incomeTotal-g.expenseTotal)+'</b></td><td>'+g.receipts.length+'</td><td>'+g.payments.length+'</td></tr>').join('');
+            const incomeRows=incomeKeys.map(k=>'<tr><td>'+incomeLabels[k]+'</td><td>'+fmt(totals.ic[k]||0)+'</td></tr>').join('');
+            const expenseRows=expenseKeys.map(k=>'<tr><td>'+expenseLabel[k]+'</td><td>'+fmt(totals.ec[k]||0)+'</td></tr>').join('');
+            const details=groups.map(g=>{
+                const ir=g.receipts.map(r=>{const p=collectionReportUserInfo(r,'income');return '<tr><td>'+collectionReportEsc(r.date||'-')+' '+collectionReportEsc(r.time||'')+'</td><td>'+collectionReportEsc(r.transactionNumber||r.id)+'</td><td>কালেকশন</td><td>'+collectionReportEsc(p.name)+' ('+collectionReportEsc(p.id||'-')+')</td><td>'+collectionReportEsc(collectionReportIncomeRows(r).map(x=>x.label+' ৳ '+collectionReportMoney(x.amount)).join(' | '))+'</td><td>'+fmt(Number(r.totalAmount)||collectionReportIncomeRows(r).reduce((n,x)=>n+x.amount,0))+'</td><td>'+collectionReportEsc(r.note||'-')+'</td></tr>';}).join('');
+                const er=g.payments.map(r=>{const amount=Number(r.totalAmount??r.amount??r.principalAmount)||0;return '<tr><td>'+collectionReportEsc(r.date||'-')+' '+collectionReportEsc(r.time||'')+'</td><td>'+collectionReportEsc(r.transactionNumber||r.id)+'</td><td>ফেরত/ব্যয়</td><td>'+collectionReportEsc(r.recipientName||'-')+' ('+collectionReportEsc(r.recipientId||'-')+')</td><td>'+collectionReportEsc(r.category||'অন্যান্য')+(r.description?' — '+collectionReportEsc(r.description):'')+' | মূল ৳ '+collectionReportMoney(r.principalAmount)+' | ইন্টারেস্ট ৳ '+collectionReportMoney(r.interestAmount)+'</td><td>'+fmt(amount)+'</td><td>'+collectionReportEsc(r.note||'-')+'</td></tr>';}).join('');
+                return '<h4 style="margin:20px 0 8px;color:#1e3c72">'+collectionReportEsc(g.name)+' — '+collectionReportEsc(g.id||'')+'</h4><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th>তারিখ/সময়</th><th>ট্রানজেকশন</th><th>ধরন</th><th>সদস্য/প্রাপক</th><th>খাতের বিস্তারিত</th><th>মোট টাকা</th><th>নোট</th></tr></thead><tbody>'+(ir+er||'<tr><td colspan="7">লেনদেন নেই</td></tr>')+'</tbody></table></div>';
+            }).join('');
+            host.innerHTML='<div style="font-size:13px;color:#475569;margin-bottom:10px">সময়কাল: <b>'+collectionReportEsc(collectionReportData.from)+'</b> থেকে <b>'+collectionReportEsc(collectionReportData.to)+'</b> | ব্রাঞ্চ: <b>'+collectionReportEsc(collectionReportData.branch)+'</b></div>'+
+                '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:12px 0"><div style="background:#ecfdf5;padding:14px;border-radius:9px">মোট কালেকশন<h3>৳ '+collectionReportMoney(totals.income)+'</h3></div><div style="background:#fff7ed;padding:14px;border-radius:9px">মোট ফেরত/ব্যয়<h3>৳ '+collectionReportMoney(totals.expense)+'</h3></div><div style="background:#eff6ff;padding:14px;border-radius:9px">নিট জমা<h3>৳ '+collectionReportMoney(totals.income-totals.expense)+'</h3></div><div style="background:#f1f5f9;padding:14px;border-radius:9px">ইউজার সংখ্যা<h3>'+groups.length+'</h3></div></div>'+
+                '<h3 style="color:#047857">১. ব্রাঞ্চের খাতভিত্তিক মোট কালেকশন</h3><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th>কালেকশনের খাত</th><th>মোট টাকা</th></tr></thead><tbody>'+incomeRows+'</tbody><tfoot><tr><th>সর্বমোট কালেকশন</th><th>'+fmt(totals.income)+'</th></tr></tfoot></table></div>'+
+                '<h3 style="color:#c2410c;margin-top:20px">২. ব্রাঞ্চের খাতভিত্তিক মোট ফেরত/ব্যয়</h3><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th>ফেরত/ব্যয়ের খাত</th><th>মোট টাকা</th></tr></thead><tbody>'+expenseRows+'</tbody><tfoot><tr><th>সর্বমোট ফেরত/ব্যয়</th><th>'+fmt(totals.expense)+'</th></tr></tfoot></table></div>'+
+                '<h3 style="color:#1e3c72;margin-top:20px">৩. ইউজারভিত্তিক সারসংক্ষেপ</h3><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th>ক্রম</th><th>ইউজার</th><th>ব্রাঞ্চ</th><th>কালেকশন</th><th>ফেরত/ব্যয়</th><th>নিট</th><th>কালেকশন ট্রানজেকশন</th><th>ব্যয় ট্রানজেকশন</th></tr></thead><tbody>'+(userRows||'<tr><td colspan="8">এই সময়সীমায় কোনো ইউজার/লেনদেন পাওয়া যায়নি।</td></tr>')+'</tbody><tfoot><tr><th colspan="3">ব্রাঞ্চ সর্বমোট</th><th>'+fmt(totals.income)+'</th><th>'+fmt(totals.expense)+'</th><th>'+fmt(totals.income-totals.expense)+'</th><th>'+collectionReportData.receipts.length+'</th><th>'+collectionReportData.payments.length+'</th></tr></tfoot></table></div>'+
+                '<h3 style="color:#1e3c72;margin-top:22px">৪. প্রত্যেক ইউজারের বিস্তারিত লেনদেন</h3>'+details;
+        }
+        function collectionReportSetRange(kind){
+            const to=collectionReportToday(),d=new Date(to+'T00:00:00');
+            if(kind==='month')d.setDate(1);else if(kind==='six'){d.setMonth(d.getMonth()-6);}
+            const from=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);
+            const f=document.getElementById('collectionReportFrom'),t=document.getElementById('collectionReportTo');if(f)f.value=from;if(t)t.value=to;
+            collectionReportLoad();
+        }
+        async function collectionReportPrint(){
+            if(collectionReportBusy)return;
+            if(!collectionReportData.from){alert('আগে রিপোর্ট সার্চ করুন।');return;}
+            const w=window.open('','_blank','width=1200,height=850');if(!w){alert('প্রিন্ট পেজ খুলতে পপ-আপ অনুমতি দিন।');return;}
+            collectionReportBusy=true;
+            try{
+                const u=getActiveSomitiUserInfo(),a=collectionReportActor||u,printedAt=new Date().toISOString(),groups=collectionReportBuildSummary();
+                const sumIncome=groups.reduce((n,g)=>n+g.incomeTotal,0),sumExpense=groups.reduce((n,g)=>n+g.expenseTotal,0);
+                const log={reportType:'collection_report',fromDate:collectionReportData.from,toDate:collectionReportData.to,branch:collectionReportData.branch,printedByUserId:String(a.userId||u.userId||''),printedByUserName:String(a.name||a.userName||u.userName||''),printedByBranch:String(a.branch||u.branch||''),printedAt,userCount:groups.length,receiptCount:collectionReportData.receipts.length,paymentCount:collectionReportData.payments.length,incomeTotal:sumIncome,expenseTotal:sumExpense,netTotal:sumIncome-sumExpense};
+                await window.addDoc(window.collection(window.db,'collection_report_print_logs'),log);
+                const html=document.getElementById('collectionReportResults')?.innerHTML||'';
+                w.document.write('<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>কালেকশন রিপোর্ট</title><style>body{font-family:Arial,sans-serif;padding:20px;color:#172033}h2{text-align:center;color:#1e3a8a}h3{margin-top:18px}table{width:100%;border-collapse:collapse;margin:10px 0 18px;font-size:10px}th,td{border:1px solid #94a3b8;padding:6px;vertical-align:top}th{background:#eaf2ff}div{break-inside:avoid}@media print{body{padding:6px}tr{break-inside:avoid}}</style></head><body><h2>দৈনিক / সময়কালভিত্তিক কালেকশন রিপোর্ট</h2><p>প্রিন্ট করেছেন: '+collectionReportEsc(a.name||a.userName||u.userName||'-')+' | ইউজার আইডি: '+collectionReportEsc(a.userId||u.userId||'-')+' | ব্রাঞ্চ: '+collectionReportEsc(a.branch||u.branch||'-')+' | প্রিন্টের সময়: '+collectionReportEsc(new Date(printedAt).toLocaleString('en-GB'))+'</p>'+html+'<script>window.onload=function(){window.print();};<\/script></body></html>');
+                w.document.close();
+            }catch(e){console.error(e);try{w.close();}catch(_){}alert('প্রিন্ট লগ সংরক্ষণ করা যায়নি, তাই প্রিন্ট করা হয়নি: '+(e.message||''));}
+            finally{collectionReportBusy=false;}
+        }
+        async function renderCollectionReportUI(container){
+            const u=getActiveSomitiUserInfo();collectionReportActor={userId:u.userId,userName:u.userName,branch:u.branch};
+            try{if(u.userId&&u.userId!=='admin'){const s=await window.getDoc(window.doc(window.db,'app_users',u.userId));if(s.exists())collectionReportActor=Object.assign(collectionReportActor,s.data()||{},{userId:u.userId});}}catch(e){console.warn(e);}
+            const today=collectionReportToday(),isAdmin=await verifyCurrentUserAdminRole();
+            let branchOptions='';
+            if(isAdmin){try{const snap=await window.getDocs(window.collection(window.db,'branches'));const names=[];snap.forEach(d=>{const b=d.data()||{},n=String(b.name||b.code||d.id);if(n)names.push(n);});branchOptions='<option value="">সকল ব্রাঞ্চ</option>'+[...new Set(names)].sort().map(n=>'<option value="'+collectionReportEsc(n)+'">'+collectionReportEsc(n)+'</option>').join('');}catch(e){branchOptions='<option value="">সকল ব্রাঞ্চ</option>';}}
+            container.innerHTML='<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:14px;padding:20px"><h3 style="color:#1e3c72">📊 কালেকশন রিপোর্ট</h3><p>নির্বাচিত সময়ের প্রত্যেক ইউজারের খাতভিত্তিক কালেকশন, ফেরত/ব্যয় এবং ব্রাঞ্চের মোট হিসাব।</p><section style="background:white;border:1px solid #bfdbfe;border-radius:10px;padding:15px;margin:14px 0"><h4>রিপোর্টের সময় নির্বাচন</h4><div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap"><label>শুরুর তারিখ<br><input id="collectionReportFrom" type="date" value="'+today+'" style="padding:10px;border:1px solid #cbd5e1;border-radius:7px"></label><label>শেষ তারিখ<br><input id="collectionReportTo" type="date" value="'+today+'" style="padding:10px;border:1px solid #cbd5e1;border-radius:7px"></label>'+(isAdmin?'<label>ব্রাঞ্চ<br><select id="collectionReportBranch" style="padding:10px;border:1px solid #cbd5e1;border-radius:7px">'+branchOptions+'</select></label>':'')+'<button onclick="collectionReportLoad()" style="padding:11px 18px;background:#1e3c72;color:white;border:0;border-radius:8px">🔎 রিপোর্ট সার্চ</button><button onclick="collectionReportSetRange(\'day\')" style="padding:10px 13px">আজ</button><button onclick="collectionReportSetRange(\'month\')" style="padding:10px 13px">এই মাস</button><button onclick="collectionReportSetRange(\'six\')" style="padding:10px 13px">গত ৬ মাস</button><button onclick="collectionReportPrint()" style="padding:11px 18px;background:#047857;color:white;border:0;border-radius:8px">🖨️ প্রিন্ট</button></div></section><div id="collectionReportResults" style="background:white;border:1px solid #e2e8f0;border-radius:10px;padding:14px">রিপোর্ট লোড হচ্ছে...</div></div>';
+            await collectionReportLoad();
         }
 
         // =========================================================================
